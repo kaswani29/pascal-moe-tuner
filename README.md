@@ -1,0 +1,172 @@
+# pascal-moe-tuner
+
+Find a fast `llama-server` configuration for a particular GGUF, GPU and context size. The tuner runs one candidate at a time, compares it with a baseline and writes the measurements, a Markdown report and a deployable llama-swap configuration.
+
+An 8–16 GiB NVIDIA Pascal card such as a GTX 1080 Ti (`sm_61`) can still make good use of a host with plenty of RAM. Modern mixture-of-experts (MoE) models may have many more weights than will fit in VRAM. Keeping some experts on the CPU can leave room for the most useful GPU work. Dense models face a different trade-off when the main weights, draft model and KV cache compete for the same memory. The fastest combination depends on the model, driver, context and CPU memory bandwidth.
+
+Python 3.10+ · standard library only at runtime · Apache-2.0
+
+## Quick start
+
+From the repository root, run the module directly or install the console command. Editable installation uses setuptools 77.0.3 or newer at build time.
+
+```bash
+python3 -m pascal_moe_tuner --help
+python3 -m pip install -e .
+pascal-moe-tuner --version
+```
+
+Try a complete simulation without a GPU, model files, network access or server binaries.
+
+```bash
+python3 -m pascal_moe_tuner detect --mock --json
+python3 -m pascal_moe_tuner tune --mock --moe --name experts \
+  --model /models/experts.gguf --mmproj /models/vision.gguf \
+  --draft-model /models/draft.gguf --draft-size-mib 1024 \
+  --max-candidates 12 --pp-tokens 2048 --out-dir demo
+python3 -m pascal_moe_tuner report --input demo/report.json
+python3 -m pascal_moe_tuner export-swap --input demo/report.json --out demo/llama-swap.yaml
+```
+
+For live measurements, use a Linux host with `nvidia-smi`, `lscpu`, a working CUDA build of `llama-server` and an unused local port. Check the server's `--help` for the flags you intend to test. Expert caching and speculative modes depend on the llama.cpp revision, fork and model. Building for Pascal alone does not add those features. Unsupported flags and incompatible model heads can produce failed candidates. Inspect their notes before interpreting a win.
+
+```bash
+pascal-moe-tuner detect
+pascal-moe-tuner tune --moe --model /models/experts.gguf \
+  --llama-server-bin ./llama.cpp/build-sm61/bin/llama-server \
+  --ctx-size 8192 --runs 5 --pp-tokens 2048 --out-dir tuning-results/moe
+
+pascal-moe-tuner tune --dense --model /models/main.gguf \
+  --draft-model /models/draft.gguf --draft-size-mib 3072 \
+  --ctx-size 16384 --runs 5 --out-dir tuning-results/dense
+```
+
+## Command reference
+
+Use `--help` after any command for the full argument list. Global `--version` prints the package version.
+
+### `detect [--ssh-host HOST] [--json] [--mock]`
+
+Print CPU model, cores and threads, available and total RAM, and the GPU inventory. JSON adds source, power limit when available, compute capability and architecture. The primary GPU is the lowest NVIDIA index. The planner and telemetry use this GPU, so isolate the intended GPU and keep unrelated GPU workloads idle. macOS supports CPU and RAM inventory. Live tuning requires an NVIDIA GPU.
+
+### `tune --model PATH [options]`
+
+| Option | Meaning and default |
+|---|---|
+| `--name NAME` | Alias, defaulting to the model filename stem |
+| `--moe` or `--dense` | Enable expert sweeps or use the default dense plan |
+| `--mmproj PATH` | Multimodal projector passed to the server |
+| `--draft-model PATH`, `--draft-size-mib N` | Draft GGUF and estimated GPU footprint. A live local run rounds the file size up to MiB if omitted. Supply the size explicitly for remote runs and simulations, where the default is zero |
+| `--ctx-size N` | Context capacity, 8192 tokens |
+| `--runs N` | Timed short generations per candidate, 3 |
+| `--pp-tokens N` | Approximate long prompt length, disabled at 0. Leave room for BOS and generation |
+| `--max-candidates N` | Upper bound including baseline, 48 |
+| `--llama-server-bin PATH` | Server executable, default `llama-server` on PATH |
+| `--host HOST`, `--port PORT` | Bind address and port, default `127.0.0.1` and `8080` |
+| `--ssh-host HOST` | Run on a remote host with noninteractive OpenSSH and Python 3 |
+| `--cuda-cache-path PATH` | Writable persistent cache directory, default `/var/cache/llama-cuda` |
+| `--out-dir DIR` | Default `tuning-results/`, containing `report.json`, `report.md` and, with a winner, `llama-swap.yaml` |
+| `--json-out PATH`, `--md-out PATH`, `--swap-out PATH` | Override individual file locations |
+| `--dry-run` | Record planned commands without launching any process. No winner or YAML |
+| `--mock` | Simulate throughput, memory pressure, OOMs, power and speculative acceptance |
+
+Dry runs and mock runs use a fixed 11 GiB GTX 1080 Ti profile with 10 GiB free and 128 GiB of host RAM. Both modes skip discovery and all SSH activity. Their output is labeled. Use distinct output directories for experiments. A failed or dry run leaves an existing YAML file untouched.
+
+Live `--ssh-host` uses SSH batch mode for detection and telemetry. It forwards the same local port to the remote server and uses a Python supervisor to stop the child on channel closure. Model, binary and cache paths must exist on the remote machine. Use absolute paths, a preconfigured SSH destination and an unused port at both ends. Leave the server bound to loopback unless you have arranged appropriate network access controls. Reports are written locally. No SSH client or remote supervisor appears in the deployed swap command.
+
+### `report --input REPORT.json [--out REPORT.md]`
+
+Regenerate Markdown without tuning. Omit `--out` to write to stdout. Schema version 1 stores the hardware snapshot, model, complete plan and commands, individual timed runs, telemetry summaries, failures, baseline, winner and frontier IDs.
+
+### `export-swap --input REPORT.json [--out llama-swap.yaml]`
+
+Export the successful winner. Override the saved settings with `--llama-server-bin PATH`, `--cuda-cache-path PATH` or `--model-alias NAME`. Output defaults to stdout. Only deploy configurations from trusted reports. Review the generated command and paths under the service account.
+
+Exit codes are 0 for success, 1 for runtime or export failure including no successful live or mock candidate, 2 for argument parsing errors, and 130 for an interrupted run. Individual failed candidates do not stop the search.
+
+## Search and measurement
+
+1. **Start with a baseline.** The first candidate uses the same model files, context, GPU layer setting (`-ngl auto`) and necessary safety settings as the tuned candidates. A projector on a GPU with at most 12,288 MiB always gets `--no-mmproj-offload`, including the baseline. Above this threshold the planner leaves placement to the server unless explicitly overridden.
+2. **Budget from free VRAM.** Start with the smaller of total and free memory. Reserve 512 MiB of safety space and a heuristic KV allowance of 128 KiB per context token, with a 256 MiB minimum. Add the draft size when present. For example, at 8192 tokens with a 3072 MiB draft, the minimum `--fit-target` is 4608 MiB. This is memory to leave free during fitting. Actual KV usage varies by architecture and precision.
+3. **Explore placement.** MoE plans try `--moe-cache-mib` at 25%, 50% and 75% of the remaining budget, rounded down to 128 MiB, and try `--moe-cache-cpu-share` values 0.0, 0.5 and 0.95. With at least 32 GiB available RAM, `-ncmoe` ranges over 0, 8, 16 and 32 layers on GPUs up to 16 GiB, or 0, 4, 8 and 16 on larger GPUs. Less available RAM limits this to 0, 4 and 8. Dense plans try the base fit reserve and increases of 512 and 1024 MiB.
+4. **Try speculation.** With a draft, the default `--spec-type` sweep covers `draft-dflash`, `draft-dspark`, `draft-mtp` and `draft-dflash,ngram-cache`. Without a separate draft, only the built-in MTP probe remains. It needs compatible weights. The planner deduplicates argument sets and rotates individual settings before combinations. The Python API accepts a `SearchSpaceConfig` for custom shares, cache fractions, layer counts, margins, `force_mmproj_cpu` and modes such as `draft-mtp,ngram-cache`. Set `spec_types=()` to skip speculation.
+5. **Measure sequentially.** A shared mutex covers launch through reaping. Live POSIX runs also take a per-account advisory lock under `~/.cache/pascal-moe-tuner/`. The tuner polls `/health`, watches process exit, warms up with 8 tokens and requests up to 64 tokens per timed `/completion`. Generation throughput (tg) is the median server-reported rate. Optional prompt processing (pp) uses a repeated long input with prompt caching disabled. The JSON stores the server's actual prompt count when supplied. Acceptance is averaged over timed responses with usable counters. Missing metrics display as a dash.
+6. **Compare successful runs.** Sampling uses device-wide `nvidia-smi` readings during startup and inference and a final sample. Peaks are sampled estimates. The tuner captures logs, classifies OOMs, errors and timeouts, and terminates, escalates and reaps the server before advancing. Highest median tg wins, then highest pp, then lowest peak VRAM. Missing secondary measurements rank behind measured values. The Pareto frontier retains every success for which no other result is at least as good on all three dimensions and better on one. The baseline can win.
+
+## Ubuntu 24.04 build for Pascal `sm_61`
+
+**Select CUDA Toolkit 12.8. CUDA 13 removed offline compilation for Pascal `sm_61`.** Check the compiler's version with `nvcc --version`. The CUDA version in the driver banner alone does not identify the selected compiler. The script rejects CUDA 13 and newer by default. `ALLOW_UNSUPPORTED_CUDA=1` bypasses the check without restoring compiler support. Versions below 12.0 generate a warning.
+
+Install a compatible NVIDIA driver and the CUDA 12.8 toolkit for Ubuntu 24.04. With NVIDIA's CUDA APT repository configured, the versioned toolkit package is `cuda-toolkit-12-8`. Then run the following on the build host.
+
+```bash
+sudo apt-get update
+sudo apt-get install build-essential git cmake ninja-build libcurl4-openssl-dev cuda-toolkit-12-8
+export CUDA_HOME=/usr/local/cuda-12.8
+export PATH="$CUDA_HOME/bin:$PATH"
+export LLAMA_DIR="$PWD/llama.cpp"
+export BUILD_DIR="$LLAMA_DIR/build-sm61"
+export JOBS=8
+export CUDA_CACHE_PATH=/var/cache/llama-cuda
+export CUDA_CACHE_MAXSIZE=2147483648
+sudo install -d -m 0750 -o "$(id -un)" -g "$(id -gn)" "$CUDA_CACHE_PATH"
+nvcc --version
+./scripts/build_llama_pascal.sh
+"$BUILD_DIR/bin/llama-server" --version
+"$BUILD_DIR/bin/llama-server" --help
+git -C "$LLAMA_DIR" rev-parse HEAD
+```
+
+The script clones llama.cpp over HTTPS when `LLAMA_DIR` is missing. An existing checkout builds in place, including a compatible fork. Set `UPDATE_LLAMA=1` to fast-forward an existing branch. For repeat builds, record the printed commit, set `LLAMA_REF` to that full commit in a clean checkout and use the same compiler and host CPU. The script performs a detached checkout when a ref is supplied. Use a fresh build directory when changing CUDA toolkits or CMake generators.
+
+The build uses `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FA_ALL_QUANTS=ON -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release`. Native CPU tuning makes the build host important. Ninja is preferred with Make as fallback. The GPU query is optional. For a service, give its account ownership of the cache directory and persist the directory across restarts or container replacements. A warm CUDA JIT cache can avoid repeated PTX compilation stalls.
+
+## Example output
+
+This excerpt comes from the synthetic quick start. The numbers illustrate the format and do not predict physical hardware performance.
+
+### Before vs. After
+
+| Metric | Baseline | Best Tuned Winner | Delta / Speedup |
+|:--|--:|--:|--:|
+| tg tok/s (median) | 13.50 | 19.17 | +42.0% |
+| pp tok/s | 179.00 | 254.18 | +42.0% |
+| Draft Acceptance % | — | 62.00 | — |
+| Peak VRAM MiB | 8806.00 | 8806.00 | +0.0% |
+| Avg Power W | 171.00 | 193.30 | +13.0% |
+| Max Power W | 171.00 | 193.30 | +13.0% |
+
+The full report includes the hardware summary, Pareto frontier, all candidate statuses and the exact command. The generated `llama-swap.yaml` substitutes llama-swap's port variable. The Python function `generate_llama_swap_yaml` also accepts `proxy`, `ttl`, `aliases` and `health_check_timeout`.
+
+```yaml
+healthCheckTimeout: 300
+models:
+  "experts":
+    env:
+      - "CUDA_CACHE_PATH=/var/cache/llama-cuda"
+      - "CUDA_CACHE_MAXSIZE=2147483648"
+    cmd: "llama-server -m /models/experts.gguf -c 8192 -ngl auto --host 127.0.0.1 --port ${PORT} --mmproj /models/vision.gguf -md /models/draft.gguf --no-mmproj-offload --spec-type draft-dflash,ngram-cache --fit-target 2560"
+```
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -v
+bash -n scripts/build_llama_pascal.sh
+```
+
+Tests use injected hardware, HTTP, telemetry and process doubles, a local Python child and fake build tools. They require no remote access, CUDA installation, real model or third-party test package.
+
+See [LICENSE](LICENSE) for the complete Apache License 2.0.
+
+---
+
+## How `pascal-moe-tuner` Differs from Existing Tools
+
+| Tool | Sweeps `--moe-cache-mib` | Sweeps `--moe-cache-cpu-share` | Sweeps `-ncmoe` | External Drafters (`dflash` / `dspark` / `mtp` + `ngram-cache`) | Auto `--no-mmproj-offload` & `--fit-target` Headroom | Outputs `llama-swap.yaml` + Pascal PTX Cache |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Upstream `llama.cpp` `moe-cache-tune.py` | Yes | Yes | No | No *(open VRAM bug #31911)* | No | No |
+| `llamacpp-autotune` | Yes | No | Yes | `mtp` / `ngram-mod` only | Partial | No |
+| **`pascal-moe-tuner`** | **Yes** | **Yes** | **Yes** | **Yes (`dflash`, `dspark`, `mtp`, stacked `ngram-cache`)** | **Yes** | **Yes (`llama-swap.yaml`)** |
+
+Use upstream `moe-cache-tune.py` when you want trace-replay analysis on a single model; use **`pascal-moe-tuner`** to auto-tune an entire multi-model low-VRAM (8–16 GB) fleet with external speculative drafters and export a ready-to-run **`llama-swap.yaml`**.

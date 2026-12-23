@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pascal-moe-tuner"
+version = "0.1.0"
+description = "Sequential llama-server tuning for memory-constrained NVIDIA GPUs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.scripts]
+pascal-moe-tuner = "pascal_moe_tuner.cli:main"
+
+[tool.setuptools]
+packages = ["pascal_moe_tuner"]

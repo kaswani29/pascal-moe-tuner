@@ -1,0 +1,161 @@
+"""Command-line entry point."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+from . import __version__
+from .exporter import (generate_llama_swap_yaml, load_json_report,
+                       render_markdown_report, save_json_report)
+from .hardware import detect_hardware, mock_hardware
+from .planner import ModelSpec, SearchSpaceConfig, generate_candidates
+from .runner import CACHE_PATH, BenchmarkResult, LlamaServerRunner, MockLlamaServerRunner
+
+
+def _positive(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def _nonnegative(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return number
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="pascal-moe-tuner",
+                                     description="Tune llama-server for low-VRAM NVIDIA GPUs.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    commands = parser.add_subparsers(required=True, dest="command")
+    detect = commands.add_parser("detect", help="inspect host CPU, RAM and GPUs")
+    detect.add_argument("--ssh-host", metavar="HOST", help="query a remote Linux host")
+    detect.add_argument("--json", action="store_true", help="emit a JSON profile")
+    detect.add_argument("--mock", action="store_true", help="use an 11 GiB Pascal fixture")
+
+    tune = commands.add_parser("tune", help="benchmark a sequential search plan")
+    tune.add_argument("--model", required=True, metavar="PATH", help="GGUF path on the server")
+    tune.add_argument("--name", help="model alias (defaults to filename stem)")
+    kinds = tune.add_mutually_exclusive_group()
+    kinds.add_argument("--moe", action="store_true", help="sweep expert placement and cache")
+    kinds.add_argument("--dense", action="store_true", help="dense model (default)")
+    tune.add_argument("--mmproj", metavar="PATH", help="multimodal projector")
+    tune.add_argument("--draft-model", metavar="PATH", help="speculative draft GGUF")
+    tune.add_argument("--draft-size-mib", type=_nonnegative, default=0, help="reserve this much for the draft")
+    tune.add_argument("--ctx-size", type=_positive, default=8192, help="server context capacity (default %(default)s)")
+    tune.add_argument("--runs", type=_positive, default=3, help="timed generations per candidate (default %(default)s)")
+    tune.add_argument("--pp-tokens", type=_nonnegative, default=0, help="approximate long prompt length, 0 disables")
+    tune.add_argument("--max-candidates", type=_positive, default=48, help="budget including baseline (default %(default)s)")
+    tune.add_argument("--ssh-host", metavar="HOST", help="benchmark via an SSH tunnel")
+    tune.add_argument("--llama-server-bin", default="llama-server", help="executable on server host (default %(default)s)")
+    tune.add_argument("--host", default="127.0.0.1", help="server bind address (default %(default)s)")
+    tune.add_argument("--port", type=_positive, default=8080, help="unused server and local tunnel port (default %(default)s)")
+    tune.add_argument("--cuda-cache-path", default=CACHE_PATH, help="persistent CUDA cache directory (default %(default)s)")
+    tune.add_argument("--out-dir", type=Path, default=Path("tuning-results"), help="output directory (default %(default)s)")
+    for flag, name in (("json", "report.json"), ("md", "report.md"), ("swap", "llama-swap.yaml")):
+        tune.add_argument(f"--{flag}-out", type=Path, metavar="PATH", help=f"override {name} location")
+    mode = tune.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="preview commands with sample hardware, no processes")
+    mode.add_argument("--mock", action="store_true", help="simulate timings on sample hardware")
+    for name, desc in (("report", "render a Markdown report"), ("export-swap", "emit llama-swap YAML")):
+        sub = commands.add_parser(name, help=desc)
+        sub.add_argument("--input", required=True, type=Path, metavar="REPORT.json", help="saved JSON report")
+        sub.add_argument("--out", type=Path, metavar="PATH", help="write to this file instead of stdout")
+        if name == "export-swap":
+            sub.add_argument("--llama-server-bin", help="override recorded binary")
+            sub.add_argument("--cuda-cache-path", help="override recorded cache path")
+            sub.add_argument("--model-alias", help="override model key")
+    return parser
+
+
+def _write(text: str, path: Path | None) -> None:
+    if path is None:
+        sys.stdout.write(text)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        print(f"Wrote {path}")
+
+
+def _tune(args: argparse.Namespace) -> int:
+    if args.draft_size_mib and not args.draft_model:
+        raise ValueError("--draft-size-mib requires --draft-model")
+    if args.pp_tokens and args.pp_tokens + 2 > args.ctx_size:
+        raise ValueError("--pp-tokens must leave context space for BOS and generation")
+    hw = mock_hardware() if args.mock or args.dry_run else detect_hardware(args.ssh_host)
+    if not hw.primary_gpu:
+        raise ValueError("no NVIDIA GPU detected, check nvidia-smi or use --mock")
+    if args.mock or args.dry_run:
+        print("Using simulated GTX 1080 Ti hardware. No live measurements.")
+    elif args.draft_model and not args.ssh_host and not args.draft_size_mib:
+        args.draft_size_mib = (Path(args.draft_model).stat().st_size + 2**20 - 1) // 2**20
+        print(f"Reserving {args.draft_size_mib} MiB based on the draft file size.")
+    model = ModelSpec(args.name or Path(args.model).stem, args.model, args.moe, args.mmproj,
+                      args.draft_model, args.draft_size_mib, args.ctx_size)
+    plan = generate_candidates(hw, model, SearchSpaceConfig(max_candidates=args.max_candidates))
+    runner = (MockLlamaServerRunner if args.mock else LlamaServerRunner)(
+        hw, llama_server_bin=args.llama_server_bin, host=args.host, port=args.port,
+        runs=args.runs, pp_tokens=args.pp_tokens, ssh_host=args.ssh_host,
+        dry_run=args.dry_run, cuda_cache_path=args.cuda_cache_path)
+    print(f"{model.name} — {len(plan)} candidates on {hw.hostname}", flush=True)
+
+    def progress(row: BenchmarkResult) -> None:
+        detail = shlex.join(row.command) if args.dry_run else (
+            f"{row.tg_tok_s_median:.2f} tg tok/s" if row.status == "ok" else (row.error_message or "")[:160])
+        print(f"  {row.candidate.candidate_id}  {row.status}  {detail}", flush=True)
+
+    report = runner.run(model, plan, on_result=progress)
+    target = args.json_out or args.out_dir / "report.json"
+    save_json_report(report, target)
+    print(f"Wrote {target}")
+    _write(render_markdown_report(report), args.md_out or args.out_dir / "report.md")
+    if report.winner:
+        print(f"Winner {report.winner_id} — {report.winner.tg_tok_s_median:.2f} tg tok/s")
+        _write(generate_llama_swap_yaml(report), args.swap_out or args.out_dir / "llama-swap.yaml")
+    elif not args.dry_run:
+        print("No successful candidate. No swap configuration written.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        if args.command == "detect":
+            hw = mock_hardware() if args.mock else detect_hardware(args.ssh_host)
+            if args.json:
+                print(json.dumps(hw.to_dict(), indent=2))
+            else:
+                print(f"{hw.hostname} ({hw.os_name}, {hw.source}) — {hw.cpu_model}, "
+                      f"{hw.cpu_cores} cores / {hw.cpu_threads} threads")
+                print(f"RAM {hw.ram_available_mib}/{hw.ram_total_mib} MiB available")
+                for gpu in hw.gpus:
+                    print(f"GPU {gpu.index} {gpu.name} ({gpu.arch}) — "
+                          f"{gpu.vram_free_mib}/{gpu.vram_total_mib} MiB free")
+                if not hw.gpus:
+                    print("No NVIDIA GPUs detected.")
+        elif args.command == "tune":
+            return _tune(args)
+        else:
+            report = load_json_report(args.input)
+            if args.command == "report":
+                _write(render_markdown_report(report), args.out)
+            else:
+                _write(generate_llama_swap_yaml(report, llama_server_bin=args.llama_server_bin,
+                                                 cuda_cache_path=args.cuda_cache_path,
+                                                 model_alias=args.model_alias), args.out)
+        return 0
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1

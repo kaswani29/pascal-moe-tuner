@@ -1,0 +1,501 @@
+"""Run one server at a time, collect measurements, and reap it before advancing."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import statistics
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Literal, Protocol, TextIO
+
+from .hardware import HardwareProfile, execute, host_command
+from .planner import ModelSpec, TuneCandidate, select_pareto_frontier, select_winner
+
+Status = Literal["ok", "oom", "error", "timeout", "dry_run"]
+Json = dict[str, Any]
+HttpClient = Callable[[str, Json | None, float], Json]
+CACHE_PATH = "/var/cache/llama-cuda"
+CACHE_SIZE = 2147483648
+
+
+@dataclass
+class TelemetrySample:
+    vram_used_mib: int | None
+    power_watts: float | None
+
+
+@dataclass
+class BenchmarkResult:
+    candidate: TuneCandidate
+    status: Status
+    exit_code: int | None = None
+    startup_time_s: float | None = None
+    tg_tok_s_runs: list[float] = field(default_factory=list)
+    tg_tok_s_median: float | None = None
+    pp_tok_s: float | None = None
+    pp_tokens: int = 0
+    draft_acceptance_pct: float | None = None
+    peak_vram_mib: int | None = None
+    avg_power_w: float | None = None
+    max_power_w: float | None = None
+    error_message: str | None = None
+    command: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TuneReport:
+    schema_version: int
+    created_at: str
+    hardware: HardwareProfile
+    model: ModelSpec
+    results: list[BenchmarkResult]
+    baseline_id: str | None
+    winner_id: str | None
+    pareto_ids: list[str]
+    mode: str = "live"
+    llama_server_bin: str = "llama-server"
+    host: str = "127.0.0.1"
+    cuda_cache_path: str = CACHE_PATH
+
+    @property
+    def winner(self) -> BenchmarkResult | None:
+        return next((r for r in self.results if r.candidate.candidate_id == self.winner_id
+                     and r.status == "ok"), None)
+
+
+class Process(Protocol):
+    def poll(self) -> int | None: ...
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+    def wait(self, timeout: float | None = None) -> int: ...
+
+
+def server_command(model: ModelSpec, candidate: TuneCandidate, binary: str,
+                   host: str, port: int | str) -> list[str]:
+    """Build the same argv for benchmarking and deployment."""
+    args = [binary, "-m", model.model_path, "-c", str(model.ctx_size),
+            "-ngl", str(model.ngl), "--host", host, "--port", str(port)]
+    if model.mmproj_path:
+        args.extend(["--mmproj", model.mmproj_path])
+    if model.draft_model_path:
+        args.extend(["-md", model.draft_model_path])
+    if model.threads is not None:
+        args.extend(["-t", str(model.threads)])
+    return args + model.extra_args + candidate.args
+
+
+# EOF on the SSH stream is a shutdown request, including on lost connections.
+# The supervisor owns the remote child and escalates if graceful shutdown stalls.
+_SUPERVISOR = """
+import fcntl, pathlib, select, subprocess, sys
+directory = pathlib.Path.home() / ".cache" / "pascal-moe-tuner"
+directory.mkdir(parents=True, exist_ok=True)
+lock = (directory / "runner.lock").open("a")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+p = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+try:
+    while p.poll() is None and not select.select([sys.stdin], [], [], 0.2)[0]:
+        pass
+finally:
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    sys.exit(p.wait())
+"""
+
+
+def _launch(argv: list[str]) -> subprocess.Popen[str]:
+    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace")
+
+
+_OOM = re.compile(r"out of memory|cudaMalloc.*?fail|failed to allocate|"
+                  r"ggml_backend_cuda_buffer_type_alloc_buffer|\bOOM\b|"
+                  r"cudaErrorMemoryAllocation|cannot allocate memory", re.I)
+
+
+class _Log:
+    """Drain the pipe continuously, keeping bounded diagnostics and an OOM marker."""
+
+    def __init__(self, proc: Process):
+        self.tail: deque[str] = deque(maxlen=20)
+        self.oom = False
+        self.threads = []
+        for key in ("stdout", "stderr"):
+            stream = getattr(proc, key, None)
+            if stream is not None:
+                thread = threading.Thread(target=self._read, args=(stream,), daemon=True)
+                thread.start()
+                self.threads.append(thread)
+
+    def _read(self, stream: TextIO) -> None:
+        with stream:
+            for line in stream:
+                if _OOM.search(line):
+                    self.oom = True
+                self.tail.append(line.strip()[-500:])
+
+    def finish(self) -> str:
+        for thread in self.threads:
+            thread.join(timeout=1)
+        return " ".join(self.tail)[-1500:]
+
+
+def _stop(proc: Process, remote: bool) -> int:
+    """Close the supervisor's input first, then terminate or kill and always wait."""
+    stdin = getattr(proc, "stdin", None)
+    if stdin:
+        try:
+            stdin.close()
+        except OSError:
+            pass
+    if remote and stdin:
+        try:
+            return proc.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+        return proc.wait(timeout=3)
+    except (subprocess.TimeoutExpired, ProcessLookupError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        return proc.wait()
+
+
+def _http(url: str, payload: Json | None, timeout: float) -> Json:
+    body = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            if payload is None and response.status == 200:
+                return {"status": "ok"}
+            return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            raise RuntimeError(f"HTTP {exc.code}: {exc.read(4096).decode(errors='replace')}") from exc
+
+
+def sample_gpu(index: int, ssh_host: str | None = None) -> TelemetrySample:
+    raw = execute(host_command(["nvidia-smi", f"--id={index}",
+                                "--query-gpu=memory.used,power.draw",
+                                "--format=csv,noheader,nounits"], ssh_host))
+    memory, power = raw.split(",")
+    return TelemetrySample(int(memory), float(power) if power.strip() not in
+                           {"N/A", "[N/A]", "[Not Supported]"} else None)
+
+
+def draft_acceptance(response: Json) -> float | None:
+    """Use accepted/proposed counts, never assume all predicted tokens were drafted."""
+    timing = response.get("timings", response)
+    for stats in (timing, timing.get("speculative"), response.get("speculative"), response):
+        if not isinstance(stats, dict):
+            continue
+        proposed = stats.get("draft_n", stats.get("drafted", stats.get("proposed")))
+        accepted = stats.get("draft_n_accepted", stats.get("accepted", stats.get("accepted_n")))
+        if proposed is None and accepted is not None:
+            proposed = stats.get("predicted_n", timing.get("predicted_n"))
+        if isinstance(proposed, (int, float)) and isinstance(accepted, (int, float)):
+            if proposed > 0 and 0 <= accepted <= proposed:
+                return 100 * accepted / proposed
+    return None
+
+
+def _rate(response: Json, prefix: str) -> float:
+    timing = response.get("timings", response)
+    rate = timing.get(prefix + "_per_second")
+    if rate is None and timing.get(prefix + "_ms"):
+        rate = 1000 * timing.get(prefix + "_n", 0) / timing[prefix + "_ms"]
+    if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
+        raise ValueError(f"missing or invalid {prefix} timing")
+    return float(rate)
+
+
+_lock = threading.Lock()
+_active = 0
+
+
+@contextmanager
+def _exclusive() -> Iterator[None]:
+    global _active
+    with _lock:
+        assert _active == 0
+        _active += 1
+        try:
+            yield
+        finally:
+            _active -= 1
+
+
+@contextmanager
+def _host_lock() -> Iterator[None]:
+    """Also exclude other live tuner processes for the same POSIX user."""
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    directory = Path.home() / ".cache" / "pascal-moe-tuner"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "runner.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("another tuner is benchmarking on this host") from exc
+        yield
+
+
+class LlamaServerRunner:
+    """Benchmark an ordered plan. The process guard is shared across runner instances."""
+
+    mode = "live"
+
+    def __init__(self, hardware: HardwareProfile, *, llama_server_bin: str = "llama-server",
+                 host: str = "127.0.0.1", port: int = 8080, ssh_host: str | None = None,
+                 runs: int = 3, pp_tokens: int = 0, dry_run: bool = False,
+                 cuda_cache_path: str = CACHE_PATH, startup_timeout: float = 180,
+                 request_timeout: float = 180, poll_interval: float = 0.25,
+                 process_launcher: Callable[[list[str]], Process] = _launch,
+                 http_client: HttpClient = _http,
+                 telemetry_sampler: Callable[[], TelemetrySample] | None = None):
+        if runs < 1 or pp_tokens < 0 or not 1 <= port <= 65535:
+            raise ValueError("invalid runs, prompt length or port")
+        self.hardware = hardware
+        self.binary, self.host, self.port = llama_server_bin, host, port
+        self.ssh_host, self.cuda_cache_path = ssh_host, cuda_cache_path
+        self.runs, self.pp_tokens, self.dry_run = runs, pp_tokens, dry_run
+        self.startup_timeout, self.request_timeout = startup_timeout, request_timeout
+        self.poll_interval = poll_interval
+        self.launch, self.http = process_launcher, http_client
+        gpu = hardware.primary_gpu
+        self.sampler = telemetry_sampler or (lambda: sample_gpu(gpu.index if gpu else 0, ssh_host))
+        target = "127.0.0.1" if ssh_host or host == "0.0.0.0" else host
+        if ":" in target:
+            target = f"[{target}]"
+        self.url = f"http://{target}:{port}"
+
+    def build_command(self, model: ModelSpec, candidate: TuneCandidate) -> list[str]:
+        args = server_command(model, candidate, self.binary, self.host, self.port)
+        args = ["env", f"CUDA_CACHE_PATH={self.cuda_cache_path}", f"CUDA_CACHE_MAXSIZE={CACHE_SIZE}", *args]
+        if not self.ssh_host:
+            return args
+        target = "127.0.0.1" if self.host == "0.0.0.0" else self.host
+        if ":" in target:
+            target = f"[{target}]"
+        forward = f"127.0.0.1:{self.port}:{target}:{self.port}"
+        return host_command(["python3", "-c", _SUPERVISOR, *args], self.ssh_host,
+                            "-o", "ExitOnForwardFailure=yes", "-L", forward)
+
+    def _ready(self, proc: Process) -> None:
+        deadline = time.monotonic() + self.startup_timeout
+        last_error = ""
+        while (remaining := deadline - time.monotonic()) > 0:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited during startup ({proc.poll()})")
+            try:
+                reply = self.http(self.url + "/health", None, min(2, remaining))
+                if reply.get("status") in ("ok", 200) or reply.get("status_code") == 200:
+                    return
+            except (OSError, RuntimeError, ValueError) as exc:
+                if _OOM.search(str(exc)):
+                    raise
+                last_error = str(exc)
+            time.sleep(min(self.poll_interval, max(0, deadline - time.monotonic())))
+        raise TimeoutError("startup health check timed out " + last_error)
+
+    def _measure(self, proc: Process, result: BenchmarkResult) -> None:
+        def completion(prompt: str, n: int) -> Json:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited ({proc.poll()})")
+            reply = self.http(self.url + "/completion",
+                              {"prompt": prompt, "n_predict": n, "temperature": 0,
+                               "cache_prompt": False, "stream": False}, self.request_timeout)
+            if "error" in reply:
+                raise RuntimeError(str(reply["error"]))
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited ({proc.poll()})")
+            return reply
+
+        prompt = "Explain how a GPU processes a matrix multiplication."
+        completion(prompt, 8)
+        rates = []
+        for _ in range(self.runs):
+            reply = completion(prompt, 64)
+            result.tg_tok_s_runs.append(_rate(reply, "predicted"))
+            acceptance = draft_acceptance(reply)
+            if acceptance is not None:
+                rates.append(acceptance)
+        result.tg_tok_s_median = statistics.median(result.tg_tok_s_runs)
+        if rates:
+            result.draft_acceptance_pct = statistics.mean(rates)
+        if self.pp_tokens:
+            reply = completion(" hello" * self.pp_tokens, 1)
+            result.pp_tok_s = _rate(reply, "prompt")
+            result.pp_tokens = reply.get("timings", reply).get("prompt_n", self.pp_tokens)
+
+    def _benchmark(self, result: BenchmarkResult) -> None:
+        samples: list[TelemetrySample] = []
+        stop = threading.Event()
+
+        def sample() -> None:
+            try:
+                samples.append(self.sampler())
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass  # Telemetry is optional, even if the driver disappears.
+
+        def monitor() -> None:
+            sample()
+            while not stop.wait(0.5):
+                sample()
+
+        started = time.monotonic()
+        log = None
+        thread = threading.Thread(target=monitor, daemon=True)
+        proc = self.launch(result.command)
+        try:
+            log = _Log(proc)
+            thread.start()
+            self._ready(proc)
+            result.startup_time_s = time.monotonic() - started
+            self._measure(proc, result)
+            stop.set()
+            thread.join()
+            sample()
+            if proc.poll() is not None:
+                raise RuntimeError(f"server exited before teardown ({proc.poll()})")
+            result.status = "ok"
+        finally:
+            stop.set()
+            result.exit_code = _stop(proc, bool(self.ssh_host))
+            if thread.ident is not None:
+                thread.join()
+            tail = log.finish() if log else ""
+            if log and log.oom:
+                result.status = "oom"
+                result.error_message = tail or "GPU allocation failed"
+            elif result.status != "ok" and tail:
+                result.error_message = tail
+            vram = [s.vram_used_mib for s in samples if s.vram_used_mib is not None]
+            power = [s.power_watts for s in samples if s.power_watts is not None]
+            result.peak_vram_mib = max(vram, default=None)
+            result.avg_power_w = statistics.mean(power) if power else None
+            result.max_power_w = max(power, default=None)
+
+    def run_candidate(self, model: ModelSpec, candidate: TuneCandidate) -> BenchmarkResult:
+        result = BenchmarkResult(candidate, "error", command=self.build_command(model, candidate))
+        if self.dry_run:
+            result.status = "dry_run"
+            return result
+        with _exclusive():
+            try:
+                if self.mode == "live" and self.launch is _launch and not self.ssh_host:
+                    with _host_lock():
+                        self._benchmark(result)
+                else:
+                    self._benchmark(result)
+            except Exception as exc:
+                message = str(exc) or type(exc).__name__
+                result.error_message = " ".join(filter(None, (message, result.error_message)))
+                if result.status == "oom" or _OOM.search(result.error_message):
+                    result.status = "oom"
+                elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                    result.status = "timeout"
+                else:
+                    result.status = "error"
+        return result
+
+    def run(self, model: ModelSpec, candidates: Iterable[TuneCandidate], *,
+            on_result: Callable[[BenchmarkResult], None] | None = None) -> TuneReport:
+        created = datetime.now(timezone.utc).isoformat()
+        results = []
+        for candidate in candidates:
+            result = self.run_candidate(model, candidate)
+            results.append(result)
+            if on_result:
+                on_result(result)
+        winner = select_winner(results)
+        return TuneReport(1, created, self.hardware, model, results,
+                          next((r.candidate.candidate_id for r in results if r.candidate.is_baseline), None),
+                          winner.candidate.candidate_id if winner else None,
+                          [r.candidate.candidate_id for r in select_pareto_frontier(results)],
+                          "dry_run" if self.dry_run else self.mode, self.binary, self.host,
+                          self.cuda_cache_path)
+
+
+class _SimulatedProcess:
+    def __init__(self, oom: bool):
+        self.code = 1 if oom else None
+
+    def poll(self) -> int | None:
+        return self.code
+
+    def terminate(self) -> None:
+        self.code = 0
+
+    def kill(self) -> None:
+        self.code = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        assert self.code is not None, "simulated server was not stopped"
+        return self.code
+
+
+class MockLlamaServerRunner(LlamaServerRunner):
+    """Deterministic synthetic measurements through the normal benchmark lifecycle."""
+
+    mode = "mock"
+
+    def _benchmark(self, result: BenchmarkResult) -> None:
+        c = result.candidate
+        free = self.hardware.vram_free_mib
+        used = self.hardware.vram_total_mib - free
+        memory = c.estimated_vram_mib if c.estimated_vram_mib is not None else int(0.6 * free)
+        oom = memory > free
+        proc = _SimulatedProcess(oom)
+        if oom:
+            result.status = "oom"
+            result.error_message = "simulated CUDA out of memory"
+        ratio = (c.moe_cache_mib or 0) / max(1, free)
+        gain = 1 + ratio * (0.8 - 0.4 * (c.moe_cache_cpu_share or 0))
+        gain *= {"draft-dflash": 1.35, "draft-dspark": 1.25, "draft-mtp": 1.18,
+                 "draft-dflash,ngram-cache": 1.42}.get(c.spec_type, 1)
+        gain /= 1 + (c.ncmoe or 0) * 0.004
+        power = round(min(245, 118 + gain * 53), 1)
+        requests = 0
+
+        def simulated_http(url: str, payload: Json | None, timeout: float) -> Json:
+            nonlocal requests
+            if payload is None:
+                return {"status": "ok"}
+            requests += 1
+            jitter = (1, 0.98, 1.02)[(requests - 1) % 3]
+            timing = {"predicted_per_second": round(13.5 * gain * jitter, 2),
+                      "prompt_per_second": round(179 * gain, 2),
+                      "prompt_n": self.pp_tokens}
+            if c.spec_type:
+                timing.update(draft_n=100, draft_n_accepted=round(45 + gain * 12))
+            return {"timings": timing}
+
+        self.launch = lambda argv: proc
+        self.http = simulated_http
+        self.sampler = lambda: TelemetrySample(used + memory, power)
+        super()._benchmark(result)
+        result.startup_time_s = round(2.5 + memory / 1024, 2)
