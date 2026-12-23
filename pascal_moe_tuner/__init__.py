@@ -5,9 +5,11 @@ __version__ = "0.1.0"
 from .exporter import (generate_llama_swap_yaml, load_json_report,
                        render_markdown_report, save_json_report)
 from .hardware import GpuInfo, HardwareProfile, detect_hardware, mock_hardware
+from .gguf_inspect import (GgufInfo, VramPlan, estimate_kv_cache_mib, inspect_gguf,
+                           kv_bytes_per_token, mock_gguf_info, plan_vram, render_vram_plan)
 from .planner import (ModelSpec, SearchSpaceConfig, TuneCandidate, generate_candidates,
-                      select_pareto_frontier, select_winner)
-from .runner import (BenchmarkResult, LlamaServerRunner, MockLlamaServerRunner,
+                      plan_candidates_with_warnings, select_pareto_frontier, select_winner)
+from .runner import (NOVEL_PROMPTS, BenchmarkResult, LlamaServerRunner, MockLlamaServerRunner,
                      TelemetrySample, TuneReport)
 
 __all__ = [
@@ -16,4 +18,7 @@ __all__ = [
     "select_pareto_frontier", "select_winner", "BenchmarkResult", "LlamaServerRunner",
     "MockLlamaServerRunner", "TelemetrySample", "TuneReport", "generate_llama_swap_yaml",
     "load_json_report", "render_markdown_report", "save_json_report",
+    "GgufInfo", "VramPlan", "inspect_gguf", "mock_gguf_info", "kv_bytes_per_token",
+    "estimate_kv_cache_mib", "plan_vram", "render_vram_plan", "NOVEL_PROMPTS",
+    "plan_candidates_with_warnings",
 ]

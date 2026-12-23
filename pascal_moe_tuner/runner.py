@@ -20,13 +20,31 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Protocol, TextIO
 
 from .hardware import HardwareProfile, execute, host_command
-from .planner import ModelSpec, TuneCandidate, select_pareto_frontier, select_winner
+from .planner import (ModelSpec, TuneCandidate, select_pareto_frontier, select_winner,
+                      unsafe_lm_cpu_share)
 
 Status = Literal["ok", "oom", "error", "timeout", "dry_run"]
 Json = dict[str, Any]
 HttpClient = Callable[[str, Json | None, float], Json]
 CACHE_PATH = "/var/cache/llama-cuda"
 CACHE_SIZE = 2147483648
+NOVEL_PROMPTS = (
+    "Write a Python function to merge unsorted closed intervals. Explain its complexity "
+    "and test nested, touching and disjoint intervals.",
+    "Given PostgreSQL events(user_id, occurred_at), calculate daily active users and "
+    "a rolling seven-day average of DAU. Include days with no events.",
+    "Design a Python asyncio worker pool with a shared rate limit, bounded queue and "
+    "graceful shutdown. Show how cancellation avoids losing pending work.",
+)
+_REPEAT_PROMPT = "Explain how a GPU processes a matrix multiplication."
+_WARMUP = "Name two primary colors."
+
+
+def _novel_prompt(index: int) -> str:
+    cycle, task = divmod(index, len(NOVEL_PROMPTS))
+    if not cycle:
+        return NOVEL_PROMPTS[task]
+    return f"Include a worked example with {cycle + 2} input records. " + NOVEL_PROMPTS[task]
 
 
 @dataclass
@@ -51,6 +69,19 @@ class BenchmarkResult:
     max_power_w: float | None = None
     error_message: str | None = None
     command: list[str] = field(default_factory=list)
+    prompt_mode: str = "repeat"  # Original schema-v1 reports always repeated the prompt.
+    novel_tg_tok_s_runs: list[float] = field(default_factory=list)
+    novel_tg_tok_s_median: float | None = None
+    repeat_tg_tok_s_runs: list[float] = field(default_factory=list)
+    repeat_tg_tok_s_median: float | None = None
+    cache_inflation_ratio: float | None = None
+
+    @property
+    def cache_warning(self) -> str | None:
+        if self.cache_inflation_ratio is not None and self.cache_inflation_ratio >= 1.25:
+            return (f"Cache inflation on {self.candidate.candidate_id} — warm repeats ran "
+                    f"{self.cache_inflation_ratio:.2f}× as fast as novel prompts.")
+        return None
 
 
 @dataclass
@@ -67,6 +98,8 @@ class TuneReport:
     llama_server_bin: str = "llama-server"
     host: str = "127.0.0.1"
     cuda_cache_path: str = CACHE_PATH
+    prompt_mode: str = "repeat"
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def winner(self) -> BenchmarkResult | None:
@@ -271,6 +304,7 @@ class LlamaServerRunner:
     def __init__(self, hardware: HardwareProfile, *, llama_server_bin: str = "llama-server",
                  host: str = "127.0.0.1", port: int = 8080, ssh_host: str | None = None,
                  runs: int = 3, pp_tokens: int = 0, dry_run: bool = False,
+                 prompt_mode: str = "novel",
                  cuda_cache_path: str = CACHE_PATH, startup_timeout: float = 180,
                  request_timeout: float = 180, poll_interval: float = 0.25,
                  process_launcher: Callable[[list[str]], Process] = _launch,
@@ -278,6 +312,9 @@ class LlamaServerRunner:
                  telemetry_sampler: Callable[[], TelemetrySample] | None = None):
         if runs < 1 or pp_tokens < 0 or not 1 <= port <= 65535:
             raise ValueError("invalid runs, prompt length or port")
+        if prompt_mode not in ("novel", "repeat", "both"):
+            raise ValueError("prompt mode must be novel, repeat or both")
+        self.prompt_mode = prompt_mode
         self.hardware = hardware
         self.binary, self.host, self.port = llama_server_bin, host, port
         self.ssh_host, self.cuda_cache_path = ssh_host, cuda_cache_path
@@ -334,18 +371,32 @@ class LlamaServerRunner:
                 raise RuntimeError(f"server exited ({proc.poll()})")
             return reply
 
-        prompt = "Explain how a GPU processes a matrix multiplication."
-        completion(prompt, 8)
-        rates = []
-        for _ in range(self.runs):
-            reply = completion(prompt, 64)
-            result.tg_tok_s_runs.append(_rate(reply, "predicted"))
-            acceptance = draft_acceptance(reply)
-            if acceptance is not None:
-                rates.append(acceptance)
-        result.tg_tok_s_median = statistics.median(result.tg_tok_s_runs)
-        if rates:
-            result.draft_acceptance_pct = statistics.mean(rates)
+        # The first series supplies all ranking metrics, including draft acceptance.
+        modes = ("novel", "repeat") if self.prompt_mode == "both" else (self.prompt_mode,)
+        for mode in modes:
+            novel = mode == "novel"
+            completion(_WARMUP if novel else _REPEAT_PROMPT, 8)
+            runs = result.novel_tg_tok_s_runs if novel else result.repeat_tg_tok_s_runs
+            rates = []
+            for i in range(self.runs):
+                reply = completion(_novel_prompt(i) if novel else _REPEAT_PROMPT, 64)
+                runs.append(_rate(reply, "predicted"))
+                acceptance = draft_acceptance(reply)
+                if acceptance is not None:
+                    rates.append(acceptance)
+            median = statistics.median(runs)
+            if novel:
+                result.novel_tg_tok_s_median = median
+            else:
+                result.repeat_tg_tok_s_median = median
+            if mode == modes[0]:
+                result.tg_tok_s_runs = runs.copy()
+                result.tg_tok_s_median = median
+                if rates:
+                    result.draft_acceptance_pct = statistics.mean(rates)
+        novel_rate = result.novel_tg_tok_s_median
+        if novel_rate is not None and novel_rate > 0 and result.repeat_tg_tok_s_median is not None:
+            result.cache_inflation_ratio = result.repeat_tg_tok_s_median / novel_rate
         if self.pp_tokens:
             reply = completion(" hello" * self.pp_tokens, 1)
             result.pp_tok_s = _rate(reply, "prompt")
@@ -400,7 +451,8 @@ class LlamaServerRunner:
             result.max_power_w = max(power, default=None)
 
     def run_candidate(self, model: ModelSpec, candidate: TuneCandidate) -> BenchmarkResult:
-        result = BenchmarkResult(candidate, "error", command=self.build_command(model, candidate))
+        result = BenchmarkResult(candidate, "error", command=self.build_command(model, candidate),
+                                 prompt_mode=self.prompt_mode)
         if self.dry_run:
             result.status = "dry_run"
             return result
@@ -437,7 +489,7 @@ class LlamaServerRunner:
                           winner.candidate.candidate_id if winner else None,
                           [r.candidate.candidate_id for r in select_pareto_frontier(results)],
                           "dry_run" if self.dry_run else self.mode, self.binary, self.host,
-                          self.cuda_cache_path)
+                          self.cuda_cache_path, prompt_mode=self.prompt_mode)
 
 
 class _SimulatedProcess:
@@ -478,6 +530,13 @@ class MockLlamaServerRunner(LlamaServerRunner):
         gain *= {"draft-dflash": 1.35, "draft-dspark": 1.25, "draft-mtp": 1.18,
                  "draft-dflash,ngram-cache": 1.42}.get(c.spec_type, 1)
         gain /= 1 + (c.ncmoe or 0) * 0.004
+        if unsafe_lm_cpu_share(self.hardware.cpu_cores, c.load_mode, c.moe_cache_cpu_share):
+            gain *= 0.32
+        elif c.load_mode == "none" and c.moe_cache_cpu_share == 0:
+            gain *= 1.12
+        warm_gain = 1.03 + (0.28 if c.moe_cache_mib else 0)
+        if "ngram-cache" in (c.spec_type or ""):
+            warm_gain += 0.45
         power = round(min(245, 118 + gain * 53), 1)
         requests = 0
 
@@ -485,9 +544,10 @@ class MockLlamaServerRunner(LlamaServerRunner):
             nonlocal requests
             if payload is None:
                 return {"status": "ok"}
-            requests += 1
+            requests = 0 if payload["n_predict"] == 8 else requests + 1
             jitter = (1, 0.98, 1.02)[(requests - 1) % 3]
-            timing = {"predicted_per_second": round(13.5 * gain * jitter, 2),
+            boost = warm_gain if payload["prompt"] == _REPEAT_PROMPT else 1
+            timing = {"predicted_per_second": round(13.5 * gain * jitter * boost, 2),
                       "prompt_per_second": round(179 * gain, 2),
                       "prompt_n": self.pp_tokens}
             if c.spec_type:

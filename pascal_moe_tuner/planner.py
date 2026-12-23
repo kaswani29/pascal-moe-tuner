@@ -40,6 +40,7 @@ class TuneCandidate:
     fit_target_mib: int | None = None
     estimated_vram_mib: int | None = None
     rationale: str = ""
+    load_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -52,12 +53,28 @@ class SearchSpaceConfig:
     vram_safety_margin_mib: int = 512
     cache_fractions: tuple[float, ...] = (0.25, 0.5, 0.75)
     force_mmproj_cpu: bool = False
+    load_modes: tuple[str, ...] = ("auto", "none")
+    allow_unsafe_lm_cpu_share: bool = False
+
+
+def unsafe_lm_cpu_share(cores: int, mode: str | None, share: float | None) -> bool:
+    """Flag the small-CPU load-mode regression observed on Pascal."""
+    return cores <= 6 and mode == "none" and share is not None and share >= 0.5
 
 
 def generate_candidates(hw: HardwareProfile, model: ModelSpec,
                         config: SearchSpaceConfig | None = None) -> list[TuneCandidate]:
-    """Cover the individual knobs before trying interactions under a bounded budget."""
+    """Return the bounded search plan without its diagnostic messages."""
+    return plan_candidates_with_warnings(hw, model, config)[0]
+
+
+def plan_candidates_with_warnings(
+    hw: HardwareProfile, model: ModelSpec, config: SearchSpaceConfig | None = None,
+) -> tuple[list[TuneCandidate], list[str]]:
+    """Cover individual knobs before combinations and report unsafe placements."""
     cfg = config or SearchSpaceConfig()
+    if any(mode not in ("auto", "none", "mmap", "mlock", "dio") for mode in cfg.load_modes):
+        raise ValueError("invalid load mode")
     if cfg.max_candidates < 1 or cfg.vram_safety_margin_mib < 0:
         raise ValueError("need a positive candidate budget and nonnegative safety margin")
     if model.ctx_size < 1 or model.draft_size_mib < 0:
@@ -85,17 +102,42 @@ def generate_candidates(hw: HardwareProfile, model: ModelSpec,
     base_fit = reserve if model.draft_model_path else None
     plan: list[TuneCandidate] = []
     seen: set[tuple[str, ...]] = set()
+    warnings = []
+    modes = cfg.load_modes or (None,)
+
+    def extra(flag: str) -> str | None:
+        for i, arg in reversed(list(enumerate(model.extra_args))):
+            if arg.startswith(flag + "="):
+                return arg.split("=", 1)[1]
+            if arg == flag and i + 1 < len(model.extra_args):
+                return model.extra_args[i + 1]
+        return None
+
+    fixed_mode = extra("-lm") or extra("--load-mode")
+    fixed_share = extra("--moe-cache-cpu-share")
 
     def add(cache: int | None = None, share: float | None = None,
-            n: int | None = None, spec: str | None = None, fit: int | None = base_fit) -> None:
+            n: int | None = None, spec: str | None = None, fit: int | None = base_fit,
+            mode: str | None = None) -> None:
         if len(plan) >= cfg.max_candidates:
             return
+        effective_mode = mode or fixed_mode
+        effective_share = float(fixed_share) if share is None and fixed_share else share
+        if unsafe_lm_cpu_share(hw.cpu_cores, effective_mode, effective_share):
+            risk = f"-lm none with --moe-cache-cpu-share >= 0.5 on {hw.cpu_cores} cores can severely slow decoding."
+            if not warnings:
+                warnings.append(("Allowed unsafe candidates (--allow-unsafe-lm-cpu-share). "
+                                 if cfg.allow_unsafe_lm_cpu_share else "Skipped unsafe candidates. ") + risk)
+            if not cfg.allow_unsafe_lm_cpu_share:
+                if not plan:
+                    raise ValueError("Unsafe baseline in extra_args. " + risk)
+                return
         flags: list[str] = []
         labels = []
         if offload and "--no-mmproj-offload" not in model.extra_args:
             flags.append("--no-mmproj-offload")
         for flag, value in (("--moe-cache-mib", cache), ("--moe-cache-cpu-share", share),
-                            ("-ncmoe", n), ("--spec-type", spec), ("--fit-target", fit)):
+                            ("-ncmoe", n), ("--spec-type", spec), ("--fit-target", fit), ("-lm", mode)):
             if value is not None:
                 flags.extend((flag, str(value)))
                 labels.append(f"{flag.lstrip('-')}={value}")
@@ -116,35 +158,44 @@ def generate_candidates(hw: HardwareProfile, model: ModelSpec,
             # Auto-fit can move main weights to RAM, but the draft and KV still need room.
             main_weights = min(main_weights, max(0, free - fit))
         estimate = main_weights + kv + (model.draft_size_mib if model.draft_model_path else 0)
-        estimate += int((cache or 0) * (1 - (share or 0))) - (n or 0) * 48
+        # CPU share changes how cache misses are served, not the GPU allocation.
+        estimate += (cache or 0) - (n or 0) * 48
         plan.append(TuneCandidate(
             "baseline" if baseline else f"c{len(plan):03d}", label, baseline, flags,
-            offload or "--no-mmproj-offload" in model.extra_args, cache, share, n, spec,
-            fit, max(0, estimate), rationale))
+            offload or "--no-mmproj-offload" in model.extra_args, cache, effective_share, n, spec,
+            fit, max(0, estimate), rationale, effective_mode))
 
     add()
     if model.is_moe:
         # Rotate dimensions so even a short search sees multiple placements.
         for i in range(max(len(caches), len(cfg.moe_cache_cpu_shares), len(layers), len(specs))):
-            if caches and cfg.moe_cache_cpu_shares:
-                add(caches[i % len(caches)], cfg.moe_cache_cpu_shares[i % len(cfg.moe_cache_cpu_shares)])
-            if i < len(layers):
-                add(n=layers[i])
-            if i < len(specs):
-                add(spec=specs[i])
+            for mode in modes:
+                if caches and cfg.moe_cache_cpu_shares:
+                    add(caches[i % len(caches)], cfg.moe_cache_cpu_shares[i % len(cfg.moe_cache_cpu_shares)],
+                        mode=mode)
+                if i < len(layers):
+                    add(n=layers[i], mode=mode)
+                if i < len(specs):
+                    add(spec=specs[i], mode=mode)
         for cache in caches:
             for share in cfg.moe_cache_cpu_shares:
-                add(cache, share)
+                for mode in modes:
+                    add(cache, share, mode=mode)
+        for cache in caches:
+            for share in cfg.moe_cache_cpu_shares:
                 for i, spec in enumerate(specs):
-                    add(cache, share, layers[i % len(layers)] if layers else None, spec)
+                    for mode in modes:
+                        add(cache, share, layers[i % len(layers)] if layers else None, spec, mode=mode)
     else:
         for spec in specs:
-            add(spec=spec)
+            for mode in modes:
+                add(spec=spec, mode=mode)
         for fit in fits:
-            add(fit=fit)
-            for spec in specs:
-                add(spec=spec, fit=fit)
-    return plan
+            for mode in modes:
+                add(fit=fit, mode=mode)
+                for spec in specs:
+                    add(spec=spec, fit=fit, mode=mode)
+    return plan, warnings
 
 
 def _scores(result: BenchmarkResult) -> tuple[float, float, float]:

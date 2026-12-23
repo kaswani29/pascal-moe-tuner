@@ -55,6 +55,18 @@ Use `--help` after any command for the full argument list. Global `--version` pr
 
 Print CPU model, cores and threads, available and total RAM, and the GPU inventory. JSON adds source, power limit when available, compute capability and architecture. The primary GPU is the lowest NVIDIA index. The planner and telemetry use this GPU, so isolate the intended GPU and keep unrelated GPU workloads idle. macOS supports CPU and RAM inventory. Live tuning requires an NVIDIA GPU.
 
+### `vram-plan [model.gguf] [options]`
+
+Estimate a GPU budget before starting a server. Supply a local GGUF v3 file or one of the synthetic profiles (`gemma4`, `qwen4`, `nemochonk`, `dense`).
+
+```bash
+pascal-moe-tuner vram-plan /models/experts-00001-of-00002.gguf --vram-mib 8192 --ctx 16384 --kv-type q8_0
+pascal-moe-tuner vram-plan --mock-arch gemma4 --mmproj-mib 800 --cpu-cores 4
+pascal-moe-tuner vram-plan --mock-arch qwen4 --draft-mib 512 --json
+```
+
+The inspector reads metadata and tensor directories, skips tensor payloads and discovers numbered siblings. Missing shards trigger a warning and proportional extrapolation. KV estimates use each layer's KV heads, head dimensions and sliding window. The plan budgets compute buffers, a 512 MiB margin, draft and projector space before recommending an expert cache in 128 MiB increments. It suggests `--no-mmproj-offload` when the projector crowds out that budget. Draft and projector sizes reserve memory only. Add their file paths to the example command for deployment. Check actual VRAM with a live run.
+
 ### `tune --model PATH [options]`
 
 | Option | Meaning and default |
@@ -64,7 +76,9 @@ Print CPU model, cores and threads, available and total RAM, and the GPU invento
 | `--mmproj PATH` | Multimodal projector passed to the server |
 | `--draft-model PATH`, `--draft-size-mib N` | Draft GGUF and estimated GPU footprint. A live local run rounds the file size up to MiB if omitted. Supply the size explicitly for remote runs and simulations, where the default is zero |
 | `--ctx-size N` | Context capacity, 8192 tokens |
-| `--runs N` | Timed short generations per candidate, 3 |
+| `--runs N` | Timed short generations per prompt set per candidate, 3 |
+| `--prompt-mode novel\|repeat\|both` | Distinct tasks (default `novel`), a warmed prompt, or both sets |
+| `--allow-unsafe-lm-cpu-share` | Include the risky load-mode and CPU-share combination on small hosts |
 | `--pp-tokens N` | Approximate long prompt length, disabled at 0. Leave room for BOS and generation |
 | `--max-candidates N` | Upper bound including baseline, 48 |
 | `--llama-server-bin PATH` | Server executable, default `llama-server` on PATH |
@@ -91,6 +105,10 @@ Export the successful winner. Override the saved settings with `--llama-server-b
 Exit codes are 0 for success, 1 for runtime or export failure including no successful live or mock candidate, 2 for argument parsing errors, and 130 for an interrupted run. Individual failed candidates do not stop the search.
 
 ## Search and measurement
+
+**Prompt bias.** The default `novel` mode warms up separately, then tests Python interval merging, a PostgreSQL rolling window and an asyncio worker pool. Longer runs use deterministic task variations. `repeat` warms and times the same prompt. With `--prompt-mode both`, each set gets `--runs` measurements and only the novel median ranks candidates. The CLI and report warn when the warm median reaches **1.25×** the novel median. This comparison can reveal optimistic MoE or ngram cache results. Prompt difficulty can also affect the ratio.
+
+**Small CPUs.** The search tries `-lm auto` and `-lm none`. On hosts with six or fewer cores, it skips `-lm none` paired with `--moe-cache-cpu-share >= 0.5` because that combination can sharply reduce throughput. Zero share remains eligible. Use `--allow-unsafe-lm-cpu-share` to benchmark the risky combinations explicitly. The CLI and report flag skips and overrides.
 
 1. **Start with a baseline.** The first candidate uses the same model files, context, GPU layer setting (`-ngl auto`) and necessary safety settings as the tuned candidates. A projector on a GPU with at most 12,288 MiB always gets `--no-mmproj-offload`, including the baseline. Above this threshold the planner leaves placement to the server unless explicitly overridden.
 2. **Budget from free VRAM.** Start with the smaller of total and free memory. Reserve 512 MiB of safety space and a heuristic KV allowance of 128 KiB per context token, with a 256 MiB minimum. Add the draft size when present. For example, at 8192 tokens with a 3072 MiB draft, the minimum `--fit-target` is 4608 MiB. This is memory to leave free during fitting. Actual KV usage varies by architecture and precision.
@@ -135,12 +153,12 @@ This excerpt comes from the synthetic quick start. The numbers illustrate the fo
 
 | Metric | Baseline | Best Tuned Winner | Delta / Speedup |
 |:--|--:|--:|--:|
-| tg tok/s (median) | 13.50 | 19.17 | +42.0% |
-| pp tok/s | 179.00 | 254.18 | +42.0% |
-| Draft Acceptance % | — | 62.00 | — |
+| tg tok/s (median) | 13.50 | 18.23 | +35.0% |
+| pp tok/s | 179.00 | 241.65 | +35.0% |
+| Draft Acceptance % | — | 61.00 | — |
 | Peak VRAM MiB | 8806.00 | 8806.00 | +0.0% |
-| Avg Power W | 171.00 | 193.30 | +13.0% |
-| Max Power W | 171.00 | 193.30 | +13.0% |
+| Avg Power W | 171.00 | 189.60 | +10.9% |
+| Max Power W | 171.00 | 189.60 | +10.9% |
 
 The full report includes the hardware summary, Pareto frontier, all candidate statuses and the exact command. The generated `llama-swap.yaml` substitutes llama-swap's port variable. The Python function `generate_llama_swap_yaml` also accepts `proxy`, `ttl`, `aliases` and `health_check_timeout`.
 
@@ -151,7 +169,7 @@ models:
     env:
       - "CUDA_CACHE_PATH=/var/cache/llama-cuda"
       - "CUDA_CACHE_MAXSIZE=2147483648"
-    cmd: "llama-server -m /models/experts.gguf -c 8192 -ngl auto --host 127.0.0.1 --port ${PORT} --mmproj /models/vision.gguf -md /models/draft.gguf --no-mmproj-offload --spec-type draft-dflash,ngram-cache --fit-target 2560"
+    cmd: "llama-server -m /models/experts.gguf -c 8192 -ngl auto --host 127.0.0.1 --port ${PORT} --mmproj /models/vision.gguf -md /models/draft.gguf --no-mmproj-offload --spec-type draft-dflash --fit-target 2560 -lm auto"
 ```
 
 ## Development

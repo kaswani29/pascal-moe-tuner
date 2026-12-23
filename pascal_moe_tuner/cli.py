@@ -12,8 +12,10 @@ from pathlib import Path
 from . import __version__
 from .exporter import (generate_llama_swap_yaml, load_json_report,
                        render_markdown_report, save_json_report)
+from .gguf_inspect import (KV_TYPES, MOCK_ARCHES, inspect_gguf, mock_gguf_info,
+                           plan_vram, render_vram_plan)
 from .hardware import detect_hardware, mock_hardware
-from .planner import ModelSpec, SearchSpaceConfig, generate_candidates
+from .planner import ModelSpec, SearchSpaceConfig, plan_candidates_with_warnings
 from .runner import CACHE_PATH, BenchmarkResult, LlamaServerRunner, MockLlamaServerRunner
 
 
@@ -41,6 +43,18 @@ def _parser() -> argparse.ArgumentParser:
     detect.add_argument("--json", action="store_true", help="emit a JSON profile")
     detect.add_argument("--mock", action="store_true", help="use an 11 GiB Pascal fixture")
 
+    vram = commands.add_parser("vram-plan", help="estimate a single-GPU budget from a GGUF v3 directory")
+    source = vram.add_mutually_exclusive_group(required=True)
+    source.add_argument("model", nargs="?", metavar="model.gguf", help="local model or numbered shard")
+    source.add_argument("--mock-arch", choices=MOCK_ARCHES, help="use synthetic metadata")
+    vram.add_argument("--vram-mib", type=_positive, default=8192)
+    vram.add_argument("--ctx", type=_positive, default=16384)
+    vram.add_argument("--kv-type", choices=KV_TYPES, default="q8_0")
+    vram.add_argument("--mmproj-mib", type=_nonnegative, default=0)
+    vram.add_argument("--draft-mib", type=_nonnegative, default=0)
+    vram.add_argument("--cpu-cores", type=_positive, default=4)
+    vram.add_argument("--json", action="store_true", help="emit the plan as JSON")
+
     tune = commands.add_parser("tune", help="benchmark a sequential search plan")
     tune.add_argument("--model", required=True, metavar="PATH", help="GGUF path on the server")
     tune.add_argument("--name", help="model alias (defaults to filename stem)")
@@ -51,7 +65,11 @@ def _parser() -> argparse.ArgumentParser:
     tune.add_argument("--draft-model", metavar="PATH", help="speculative draft GGUF")
     tune.add_argument("--draft-size-mib", type=_nonnegative, default=0, help="reserve this much for the draft")
     tune.add_argument("--ctx-size", type=_positive, default=8192, help="server context capacity (default %(default)s)")
-    tune.add_argument("--runs", type=_positive, default=3, help="timed generations per candidate (default %(default)s)")
+    tune.add_argument("--runs", type=_positive, default=3, help="timed generations per prompt set (default %(default)s)")
+    tune.add_argument("--prompt-mode", choices=("novel", "repeat", "both"), default="novel",
+                      help="compare distinct or warmed prompts (default %(default)s)")
+    tune.add_argument("--allow-unsafe-lm-cpu-share", action="store_true",
+                      help="allow -lm none with CPU share >= 0.5 on hosts with at most 6 cores")
     tune.add_argument("--pp-tokens", type=_nonnegative, default=0, help="approximate long prompt length, 0 disables")
     tune.add_argument("--max-candidates", type=_positive, default=48, help="budget including baseline (default %(default)s)")
     tune.add_argument("--ssh-host", metavar="HOST", help="benchmark via an SSH tunnel")
@@ -100,19 +118,26 @@ def _tune(args: argparse.Namespace) -> int:
         print(f"Reserving {args.draft_size_mib} MiB based on the draft file size.")
     model = ModelSpec(args.name or Path(args.model).stem, args.model, args.moe, args.mmproj,
                       args.draft_model, args.draft_size_mib, args.ctx_size)
-    plan = generate_candidates(hw, model, SearchSpaceConfig(max_candidates=args.max_candidates))
+    config = SearchSpaceConfig(max_candidates=args.max_candidates,
+                               allow_unsafe_lm_cpu_share=args.allow_unsafe_lm_cpu_share)
+    plan, warnings = plan_candidates_with_warnings(hw, model, config)
+    for warning in warnings:
+        print(f"Warning — {warning}")
     runner = (MockLlamaServerRunner if args.mock else LlamaServerRunner)(
         hw, llama_server_bin=args.llama_server_bin, host=args.host, port=args.port,
-        runs=args.runs, pp_tokens=args.pp_tokens, ssh_host=args.ssh_host,
+        runs=args.runs, prompt_mode=args.prompt_mode, pp_tokens=args.pp_tokens, ssh_host=args.ssh_host,
         dry_run=args.dry_run, cuda_cache_path=args.cuda_cache_path)
-    print(f"{model.name} — {len(plan)} candidates on {hw.hostname}", flush=True)
+    print(f"{model.name} — {len(plan)} candidates on {hw.hostname}, prompt mode {args.prompt_mode}", flush=True)
 
     def progress(row: BenchmarkResult) -> None:
         detail = shlex.join(row.command) if args.dry_run else (
             f"{row.tg_tok_s_median:.2f} tg tok/s" if row.status == "ok" else (row.error_message or "")[:160])
         print(f"  {row.candidate.candidate_id}  {row.status}  {detail}", flush=True)
+        if row.cache_warning:
+            print(f"  Warning — {row.cache_warning}", flush=True)
 
     report = runner.run(model, plan, on_result=progress)
+    report.warnings.extend(warnings)
     target = args.json_out or args.out_dir / "report.json"
     save_json_report(report, target)
     print(f"Wrote {target}")
@@ -142,6 +167,11 @@ def main(argv: list[str] | None = None) -> int:
                           f"{gpu.vram_free_mib}/{gpu.vram_total_mib} MiB free")
                 if not hw.gpus:
                     print("No NVIDIA GPUs detected.")
+        elif args.command == "vram-plan":
+            info = mock_gguf_info(args.mock_arch) if args.mock_arch else inspect_gguf(args.model)
+            plan = plan_vram(info, vram_mib=args.vram_mib, ctx_size=args.ctx, kv_type=args.kv_type,
+                             mmproj_mib=args.mmproj_mib, draft_mib=args.draft_mib, cpu_cores=args.cpu_cores)
+            print(json.dumps(plan.to_dict(), indent=2) if args.json else render_vram_plan(plan))
         elif args.command == "tune":
             return _tune(args)
         else:

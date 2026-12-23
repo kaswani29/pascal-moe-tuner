@@ -67,7 +67,14 @@ def render_markdown_report(report: TuneReport) -> str:
              f"{report.created_at} · **{report.mode.upper()}**", ""]
     if report.mode != "live":
         lines += ["> Synthetic profile. This report contains no live benchmark measurements.", ""]
+    for warning in report.warnings:
+        lines += [f"> **Warning** — {_cell(warning)}", ""]
+    inflated = [r for r in report.results if r.cache_warning]
+    if inflated:
+        lines += [f"> **Cache inflation warning** — {len(inflated)} candidates reached at least "
+                  "1.25× on warm repeats. Ranking uses novel prompts.", ""]
     lines += ["## Hardware & Model", "",
+              f"- Prompt mode — `{report.prompt_mode}`",
               f"- Host — {_cell(hw.hostname)} ({_cell(hw.os_name)}, {_cell(hw.source)})",
               f"- GPU — {_cell(gpu_text)}",
               f"- CPU — {_cell(hw.cpu_model)}, {hw.cpu_cores} cores / {hw.cpu_threads} threads",
@@ -96,16 +103,20 @@ def render_markdown_report(report: TuneReport) -> str:
     if not report.pareto_ids:
         lines.append("No successful measurements.")
     lines += ["", "## Full Candidate Leaderboard", "",
-              "| ID | Configuration | Status | tg tok/s | pp tok/s | Draft % | Peak MiB | Avg / max W | Notes |",
-              "|:--|:--|:--|--:|--:|--:|--:|--:|:--|"]
+              "| ID | Configuration | Status | tg tok/s | pp tok/s | Draft % | Peak MiB | Avg / max W | "
+              "Cache inflation (repeat / novel) | Notes |",
+              "|:--|:--|:--|--:|--:|--:|--:|--:|--:|:--|"]
     for row in sorted(report.results, key=lambda r: (r.status != "ok", -(r.tg_tok_s_median or 0),
                                                     -(r.pp_tok_s or 0), r.peak_vram_mib or float("inf"))):
         c = row.candidate
+        ratio = "—" if row.cache_inflation_ratio is None else f"{row.cache_inflation_ratio:.2f}×"
+        if row.cache_warning:
+            ratio = f"**{ratio}**"
         lines.append(f"| {c.candidate_id} | {_cell(c.label)} | {_status(row)} | "
                      f"{_number(row.tg_tok_s_median)} | {_number(row.pp_tok_s)} | "
                      f"{_number(row.draft_acceptance_pct)} | {_number(row.peak_vram_mib)} | "
                      f"{_number(row.avg_power_w)} / {_number(row.max_power_w)} | "
-                     f"{_cell(row.error_message or '')[:240]} |")
+                     f"{ratio} | {_cell(row.error_message or '')[:240]} |")
     if winner:
         lines += ["", "## Winning llama-server command", "", "```sh",
                   shlex.join(winner.command) if winner.command else _deployment(report), "```"]
