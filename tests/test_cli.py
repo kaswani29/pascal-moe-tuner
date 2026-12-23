@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import contextlib
 import io
 import json
@@ -7,9 +9,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from pascal_moe_tuner.cli import main
+from pascal_moe_tuner.doctor import DoctorReport, run_doctor
 
 SCRIPT = Path("scripts/build_llama_pascal.sh")
 
@@ -27,9 +31,46 @@ class CliTests(unittest.TestCase):
         return result.stdout
 
     def test_help_and_version(self):
-        for cmd in ([], ["detect"], ["tune"], ["report"], ["export-swap"]):
+        for cmd in ([], ["detect"], ["doctor"], ["tune"], ["report"], ["export-swap"]):
             self.assertIn("usage:", self.cli(*cmd, "--help"))
         self.assertIn("0.1.0", self.cli("--version"))
+
+    def test_doctor_flags_and_validation(self) -> None:
+        help_text = self.cli("doctor", "--help")
+        for flag in ("--llama-server-bin", "--llama-cli-bin", "--threads", "-t N", "--json", "--strict"):
+            self.assertIn(flag, help_text)
+        for invalid in ("0", "-1", "abc"):
+            self.cli("doctor", "-t", invalid, code=2)
+
+    def test_doctor_json_strict_and_explicit_paths(self) -> None:
+        def diagnose(**kwargs: Any) -> DoctorReport:
+            return run_doctor(**kwargs, executor=lambda args: "", which=lambda name: None,
+                              os_name="Linux", hostname="test", env={}, cpu_count=lambda: 8,
+                              read_file=lambda path: "")
+
+        with patch("pascal_moe_tuner.cli.run_doctor", side_effect=diagnose) as run:
+            for flags, code, status in [([], 0, "warn"), (["--strict"], 1, "warn"),
+                                        (["--llama-server-bin", "/missing", "--llama-cli-bin", "/cli"], 1, "fail")]:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(main(["doctor", "--json", "--threads", "9", *flags]), code)
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["status"], status)
+                self.assertEqual(report["schema_version"], 1)
+                self.assertIn("planned -t 9", report["checks"][2]["summary"])
+            run.assert_called_with(llama_server_bin="/missing", llama_cli_bin="/cli", threads=9)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["doctor", "-t", "3"]), 0)
+            self.assertIn("[WARN]", out.getvalue())
+            self.assertIn("planned -t 3", out.getvalue())
+
+    def test_doctor_fatal_error(self) -> None:
+        err = io.StringIO()
+        with patch("pascal_moe_tuner.cli.run_doctor", side_effect=OSError("probe failed")), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(main(["doctor"]), 1)
+        self.assertIn("probe failed", err.getvalue())
 
     def test_detect_and_validation(self):
         self.assertIn("sm_61", self.cli("detect", "--mock"))

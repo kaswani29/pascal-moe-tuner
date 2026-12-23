@@ -55,6 +55,19 @@ Use `--help` after any command for the full argument list. Global `--version` pr
 
 Print CPU model, cores and threads, available and total RAM, and the GPU inventory. JSON adds source, power limit when available, compute capability and architecture. The primary GPU is the lowest NVIDIA index. The planner and telemetry use this GPU, so isolate the intended GPU and keep unrelated GPU workloads idle. macOS supports CPU and RAM inventory. Live tuning requires an NVIDIA GPU.
 
+### `doctor [--llama-server-bin PATH] [--llama-cli-bin PATH] [-t N] [--json] [--strict]`
+
+Check the local host before benchmarking. The command looks for both executables on `PATH` unless you supply their paths. Use `--threads N` or `-t N` to check a planned server thread count.
+
+```bash
+pascal-moe-tuner doctor --llama-server-bin ./llama.cpp/build-sm61/bin/llama-server -t 3
+pascal-moe-tuner doctor --json --strict
+```
+
+The report covers OpenMP linkage and wait settings, CPU oversubscription, RAM and swap pressure. Linux checks include NVIDIA VRAM and PCIe links, hugepages and swappiness. macOS reports Metal support and the wired GPU memory cap. Recommendations leave system settings unchanged.
+
+Use `--json` for a schema version 1 report. Warnings such as missing auto-discovered binaries or an unavailable GPU exit 0 by default and 1 with `--strict`. An invalid explicit binary path or a fatal error always exits 1.
+
 ### `vram-plan [model.gguf] [options]`
 
 Estimate a GPU budget before starting a server. Supply a local GGUF v3 file or a synthetic profile. Alongside `gemma4`, `qwen4`, `nemochonk` and `dense`, the late-December 2026 presets model two dense alternatives for 8 GiB cards.

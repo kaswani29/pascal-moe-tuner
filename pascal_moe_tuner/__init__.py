@@ -1,7 +1,10 @@
 """Plan and benchmark llama-server deployments on constrained NVIDIA GPUs."""
 
+from __future__ import annotations
+
 __version__ = "0.1.0"
 
+from .doctor import DoctorCheck, DoctorReport, render_doctor_report, run_doctor
 from .exporter import (generate_llama_swap_yaml, load_json_report,
                        render_markdown_report, save_json_report)
 from .hardware import GpuInfo, HardwareProfile, detect_hardware, mock_hardware
@@ -20,5 +23,5 @@ __all__ = [
     "load_json_report", "render_markdown_report", "save_json_report",
     "GgufInfo", "VramPlan", "inspect_gguf", "mock_gguf_info", "kv_bytes_per_token",
     "estimate_kv_cache_mib", "plan_vram", "render_vram_plan", "NOVEL_PROMPTS",
-    "plan_candidates_with_warnings",
+    "plan_candidates_with_warnings", "DoctorCheck", "DoctorReport", "run_doctor", "render_doctor_report",
 ]

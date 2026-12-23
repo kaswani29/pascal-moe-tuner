@@ -33,3 +33,4 @@ jobs:
           pascal-moe-tuner --version
           pascal-moe-tuner detect --mock
           pascal-moe-tuner detect --mock --json
+          pascal-moe-tuner doctor --json

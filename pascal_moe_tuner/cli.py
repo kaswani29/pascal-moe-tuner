@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .doctor import render_doctor_report, run_doctor
 from .exporter import (generate_llama_swap_yaml, load_json_report,
                        render_markdown_report, save_json_report)
 from .gguf_inspect import (KV_TYPES, MOCK_ARCHES, inspect_gguf, mock_gguf_info,
@@ -42,6 +43,13 @@ def _parser() -> argparse.ArgumentParser:
     detect.add_argument("--ssh-host", metavar="HOST", help="query a remote Linux host")
     detect.add_argument("--json", action="store_true", help="emit a JSON profile")
     detect.add_argument("--mock", action="store_true", help="use an 11 GiB Pascal fixture")
+
+    doctor = commands.add_parser("doctor", help="diagnose local llama.cpp builds and MoE offload")
+    doctor.add_argument("--llama-server-bin", metavar="PATH", help="inspect this llama-server executable")
+    doctor.add_argument("--llama-cli-bin", metavar="PATH", help="inspect this llama-cli executable")
+    doctor.add_argument("--threads", "-t", type=_positive, metavar="N", help="planned llama-server thread count")
+    doctor.add_argument("--json", action="store_true", help="emit a JSON diagnostic report")
+    doctor.add_argument("--strict", action="store_true", help="exit 1 on warnings as well as failures")
 
     vram = commands.add_parser("vram-plan", help="estimate a single-GPU budget from a GGUF v3 directory")
     source = vram.add_mutually_exclusive_group(required=True)
@@ -167,6 +175,11 @@ def main(argv: list[str] | None = None) -> int:
                           f"{gpu.vram_free_mib}/{gpu.vram_total_mib} MiB free")
                 if not hw.gpus:
                     print("No NVIDIA GPUs detected.")
+        elif args.command == "doctor":
+            diagnosis = run_doctor(llama_server_bin=args.llama_server_bin, llama_cli_bin=args.llama_cli_bin,
+                                   threads=args.threads)
+            print(json.dumps(diagnosis.to_dict(), indent=2) if args.json else render_doctor_report(diagnosis))
+            return int(diagnosis.status == "fail" or (args.strict and diagnosis.status == "warn"))
         elif args.command == "vram-plan":
             info = mock_gguf_info(args.mock_arch) if args.mock_arch else inspect_gguf(args.model)
             plan = plan_vram(info, vram_mib=args.vram_mib, ctx_size=args.ctx, kv_type=args.kv_type,
