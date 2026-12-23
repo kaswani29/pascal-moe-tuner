@@ -1,8 +1,8 @@
-# pascal-moe-tuner
+# Pascal MoE Tuner — Auto-Tune 8–16 GB GPUs for `llama.cpp` MoE & Speculative Decoding
 
 [![CI](https://github.com/kaswani29/pascal-moe-tuner/actions/workflows/ci.yml/badge.svg)](https://github.com/kaswani29/pascal-moe-tuner/actions/workflows/ci.yml)
 
-Find a fast `llama-server` configuration for a particular GGUF, GPU and context size. The tuner runs one candidate at a time, compares it with a baseline and writes the measurements, a Markdown report and a deployable `llama-swap.yaml` configuration.
+**Automatically find the fastest `llama-server` flags for low-VRAM GPUs (GTX 1070 / 1080 Ti & 8–16 GB cards)** running large MoE models + speculative decoding (`--moe-cache-mib`, `cpu-share`, `-ncmoe`, `dflash`/`dspark`/`mtp`), then export a ready-to-run `llama-swap.yaml`. Runs one candidate at a time, compares against a baseline, and writes raw measurements plus a Markdown report.
 
 ![pascal-moe-tuner Pareto sweep and auto-exported llama-swap.yaml on EVGA GTX 1070 8 GB](assets/pareto_hero.png)
 
