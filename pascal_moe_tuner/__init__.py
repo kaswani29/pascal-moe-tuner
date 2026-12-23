@@ -12,6 +12,8 @@ from .gguf_inspect import (GgufInfo, VramPlan, estimate_kv_cache_mib, inspect_gg
                            kv_bytes_per_token, mock_gguf_info, plan_vram, render_vram_plan)
 from .planner import (ModelSpec, SearchSpaceConfig, TuneCandidate, generate_candidates,
                       plan_candidates_with_warnings, select_pareto_frontier, select_winner)
+from .rco import (RcoProfile, TensorTypeRule, build_heuristic_rco_profile, load_rco_allocation,
+                  parse_rco_allocation, render_rco_profile)
 from .runner import (NOVEL_PROMPTS, BenchmarkResult, LlamaServerRunner, MockLlamaServerRunner,
                      TelemetrySample, TuneReport)
 
@@ -23,5 +25,7 @@ __all__ = [
     "load_json_report", "render_markdown_report", "save_json_report",
     "GgufInfo", "VramPlan", "inspect_gguf", "mock_gguf_info", "kv_bytes_per_token",
     "estimate_kv_cache_mib", "plan_vram", "render_vram_plan", "NOVEL_PROMPTS",
+    "RcoProfile", "TensorTypeRule", "parse_rco_allocation", "load_rco_allocation",
+    "build_heuristic_rco_profile", "render_rco_profile",
     "plan_candidates_with_warnings", "DoctorCheck", "DoctorReport", "run_doctor", "render_doctor_report",
 ]

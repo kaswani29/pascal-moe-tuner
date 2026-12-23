@@ -70,7 +70,7 @@ Use `--json` for a schema version 1 report. Warnings such as missing auto-discov
 
 ### `vram-plan [model.gguf] [options]`
 
-Estimate a GPU budget before starting a server. Supply a local GGUF v3 file or a synthetic profile. Alongside `gemma4`, `qwen4`, `nemochonk` and `dense`, the late-December 2026 presets model two dense alternatives for 8 GiB cards.
+Estimate a GPU budget before starting a server. Supply a local GGUF v3 file or a preset. Alongside `gemma4`, `qwen4`, `nemochonk` and `dense`, two presets model dense alternatives for 8 GiB cards.
 
 - `muse-glimmer-8gb` uses 7,117 MiB of 29.6B `IQ2_XXS_RXS` weights. With two KV heads and a 2,048-token window on three of every four layers, `q8_0` KV takes 263 MiB at 32K and 484 MiB at 64K. Full GPU placement leaves 300 and 79 MiB respectively after compute overhead, below the default 512 MiB safety margin.
 - `loyal-6gb` uses 5,878 MiB of 26.9B rotated ternary `TQ1_0` weights, leaving 2,314 MiB for KV and overhead.
@@ -79,9 +79,38 @@ Estimate a GPU budget before starting a server. Supply a local GGUF v3 file or a
 pascal-moe-tuner vram-plan /models/experts-00001-of-00002.gguf --vram-mib 8192 --ctx 16384 --kv-type q8_0
 pascal-moe-tuner vram-plan --mock-arch gemma4 --mmproj-mib 800 --cpu-cores 4
 pascal-moe-tuner vram-plan --mock-arch qwen4 --draft-mib 512 --json
+pascal-moe-tuner vram-plan --mock-arch qwen38-27b-gsq-iq3s-mtp --vram-mib 16384
 ```
 
+**Verified GSQ-RCO presets.** GPU GiB counts eligible weights before fitting, KV cache and compute buffers. The planner treats `token_embd.weight`, per-layer embeddings (PLE) and N-gram tables as CPU lookups using 0 MiB VRAM.
+
+| Preset | File GiB | GPU GiB | CPU `token_embd` | Placement notes |
+|---|---:|---:|---:|---|
+| `qwen4-gsq-q3k-xxs` | 13.47 | 12.07 | 970 MiB | Shard 1, optional 467 MiB MTP excluded from GPU |
+| `qwen4-gsq-iq3-xxs` | 14.47 | 13.07 | 970 MiB | Shard 1, same MTP handling at 3.25 bpw |
+| `inkling-gsq-iq2s` | 8.36 | 7.50 | 883 MiB | Middle 12 layers loop 3×, dspark draft uses `--draft-mib 385` |
+| `gemma4-gsq-iq2s` | 8.09 | 7.43 | 672 MiB | Split PLE builds take `--ple /path/to/gemma4-ple.gguf` |
+| `qwen38-27b-gsq-iq2xs` | 7.84 | 7.68 | 165 MiB | IQ1_M embedding, expect CPU spill on 8 GiB |
+| `qwen38-27b-gsq-iq3s-mtp` | 11.29 | 11.03 | 265 MiB | IQ2_S embedding, 332 MiB MTP included. Try 16,384 MiB on a 24 GB M4 |
+| `glimmer-gsq-iq2xs` | 10.24 | 7.73 | 2,565 MiB | BF16 embedding, optional dflash draft uses `--draft-mib 1796` |
+
+Both Qwen4 presets need the CPU/SSD N-gram table. Symlink the BF16 or Q8_0 table as numbered shard 2 using the command in the plan, or pass `--ple /path/to/Qwen4-35B-A3B-ngram-*.gguf` to a supported `llama-server` build.
+
 The inspector reads metadata and tensor directories, skips tensor payloads and discovers numbered siblings. Missing shards trigger a warning and proportional extrapolation. KV estimates use each layer's KV heads, head dimensions and sliding window. The plan budgets compute buffers, a 512 MiB margin, draft and projector space before recommending an expert cache in 128 MiB increments. It suggests `--no-mmproj-offload` when the projector crowds out that budget. Draft and projector sizes reserve memory only. Add their file paths to the example command for deployment. Check actual VRAM with a live run.
+
+### `rco-profile [allocation | --arch {moe,dense}] [options]`
+
+Turn a local ISTA-DASLab allocation into a shell-quoted `llama-quantize` example, or start with a built-in sensitivity heuristic. The command only prints a profile. Heuristic tiers from 2.5 to 3.5 bits per weight in 0.25 steps are estimates.
+
+```bash
+pascal-moe-tuner rco-profile Qwen4-35B-A3B-GSQ-RCO-IQ2_S.rco-allocation.txt --imatrix imatrix.gguf
+pascal-moe-tuner rco-profile --arch moe --target-bpw 2.75 --flags-only
+pascal-moe-tuner rco-profile --arch dense --target-bpw 3.5 --json
+```
+
+Files default to `--granularity compact` for lossless grouping. Use `exact` for one rule per tensor or `role` for the most frequent type per role across layers. Heuristics use `role`. Float norms, routers and biases are skipped unless you pass `--include-fixed`. The embedding keeps its declared type. Check warnings for types such as `Q2_0` that may need a patched build.
+
+Set `--input-gguf`, `--output-gguf` and `--base-quant` to customize the example. Use `--flags-only` for shell-quoted overrides or `--json` for a schema version 1 profile.
 
 ### `tune --model PATH [options]`
 

@@ -31,7 +31,9 @@ _BLOCKS = {
 }
 KV_TYPES = {"f16": 1, "bf16": 30, "f32": 0, "q8_0": 8, "q4_0": 2, "q4_1": 3,
             "q5_0": 6, "q5_1": 7}
-MOCK_ARCHES = ("gemma4", "qwen4", "nemochonk", "dense", "muse-glimmer-8gb", "loyal-6gb")
+MOCK_ARCHES = ("gemma4", "qwen4", "nemochonk", "dense", "muse-glimmer-8gb", "loyal-6gb",
+               "qwen4-gsq-q3k-xxs", "qwen4-gsq-iq3-xxs", "inkling-gsq-iq2s", "gemma4-gsq-iq2s",
+               "qwen38-27b-gsq-iq2xs", "qwen38-27b-gsq-iq3s-mtp", "glimmer-gsq-iq2xs")
 LayerValue = int | list[int]
 
 
@@ -71,6 +73,9 @@ class GgufInfo:
     non_expert_bytes: int = 0
     warnings: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict, repr=False)
+    cpu_resident_bytes: int = 0
+    cpu_resident_tensor_count: int = 0
+    notes: list[str] = field(default_factory=list)
 
     @property
     def is_moe(self) -> bool:
@@ -82,7 +87,11 @@ class GgufInfo:
 
     @property
     def non_expert_tensor_count(self) -> int:
-        return self.tensor_count - self.expert_tensor_count
+        return self.tensor_count - self.expert_tensor_count - self.cpu_resident_tensor_count
+
+    @property
+    def cpu_resident_mib(self) -> float:
+        return self.cpu_resident_bytes / _MIB
 
     @property
     def expert_mib(self) -> float:
@@ -180,6 +189,10 @@ class _Reader:
 _EXPERT = re.compile(r"_exps(?:\.|$)|\.experts\.|_exp_|ffn_(?:gate_up|gate|up|down)_exps")
 
 
+def is_lookup_tensor(name: str) -> bool:
+    return name == "token_embd.weight" or "per_layer_token_embd" in name or "ngram" in name
+
+
 def _read_directory(path: Path) -> GgufInfo:
     # Raw file underneath our bounded buffer avoids implicit OS-stream read-ahead.
     with path.open("rb", buffering=0) as stream:
@@ -218,7 +231,10 @@ def _read_directory(path: Path) -> GgufInfo:
                 unknown.add(kind)
                 info.warnings.append(f"Unknown GGML type {kind}. Estimating its tensors as F32.")
             size = _row_bytes(dims[0], kind) * math.prod(dims[1:])
-            if _EXPERT.search(name):
+            if is_lookup_tensor(name):
+                info.cpu_resident_tensor_count += 1
+                info.cpu_resident_bytes += size
+            elif _EXPERT.search(name):
                 info.expert_tensor_count += 1
                 info.expert_bytes += size
             else:
@@ -254,6 +270,8 @@ def inspect_gguf(path: str | Path, *, discover_shards: bool = True) -> GgufInfo:
             info.shards_found += 1
             info.tensor_count += other.tensor_count
             info.expert_tensor_count += other.expert_tensor_count
+            info.cpu_resident_tensor_count += other.cpu_resident_tensor_count
+            info.cpu_resident_bytes += other.cpu_resident_bytes
             info.non_expert_bytes += other.non_expert_bytes
             info.expert_bytes += other.expert_bytes
             info.warnings.extend(w for w in other.warnings if w not in info.warnings)
@@ -275,10 +293,7 @@ def inspect_gguf(path: str | Path, *, discover_shards: bool = True) -> GgufInfo:
 
 
 def mock_gguf_info(arch: str) -> GgufInfo:
-    """Return an illustrative whole-model fixture.
-
-    Muse Glimmer uses 6.95 GiB IQ2_XXS_RXS weights. The GSQ-RCO variant is 7.40 GiB.
-    """
+    """Return a placement preset, with optional weights detailed in its notes."""
     if arch == "gemma4":
         full = [(i + 1) % 6 == 0 for i in range(48)]
         return GgufInfo(arch, "Gemma-4 MoE", block_count=48, embedding_length=3072,
@@ -314,6 +329,91 @@ def mock_gguf_info(arch: str) -> GgufInfo:
         return GgufInfo(arch, "Loyal 26.9B rotated ternary TQ1_0", block_count=48, embedding_length=4096,
                         context_length=65536, head_count=32, head_count_kv=4, key_length=128, value_length=128,
                         feed_forward_length=14336, tensor_count=435, non_expert_bytes=5878 * _MIB)
+    if arch in ("qwen4-gsq-q3k-xxs", "qwen4-gsq-iq3-xxs"):
+        iq = arch == "qwen4-gsq-iq3-xxs"
+        quant, total, fixed, experts = (("IQ3_XXS", 14817, 2048, 11332) if iq else
+                                        ("Q3_K_XXS", 13793, 1920, 10436))
+        notes = [
+            f"Shard 1 ({total:,} MiB) includes CPU-resident BF16 token_embd.weight "
+            "(970 MiB / 0.95 GiB, 0 MiB VRAM).",
+            "The optional blk.40 MTP head (~467 MiB) loads only for speculative decoding "
+            "and is excluded from this budget.",
+            "Shard 2 is a 20B-parameter N-gram lookup table (CPU/SSD, 0 MiB VRAM). "
+            "Link BF16 or the 21.76 GB Q8_0 table, or use --ple /path/to/Qwen4-35B-A3B-ngram-*.gguf "
+            "on supported llama.cpp builds.",
+            f"ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf Qwen4-35B-A3B-GSQ-RCO-{quant}-00002-of-00002.gguf",
+        ]
+        if iq:
+            notes.append("3.25 bpw IQ family, 100.2% task-average recovery on ISTA-DASLab evaluations.")
+        return GgufInfo(arch, f"Qwen4-35B-A3B GSQ-RCO {quant} ({total / 1024:.2f} GiB)",
+                        block_count=40, embedding_length=2048, context_length=262144, head_count=16,
+                        head_count_kv=[0, 0, 0, 2] * 10, key_length=256, value_length=256,
+                        feed_forward_length=6144, expert_feed_forward_length=768,
+                        expert_count=192, expert_used_count=8, split_count=2, shards_found=2,
+                        tensor_count=911, expert_tensor_count=120, cpu_resident_tensor_count=1,
+                        non_expert_bytes=fixed * _MIB, expert_bytes=experts * _MIB,
+                        cpu_resident_bytes=970 * _MIB, notes=notes)
+    if arch == "inkling-gsq-iq2s":
+        return GgufInfo(arch, "Inkling-2-Mini GSQ-RCO IQ2_S (8.36 GiB / 7.50 GiB GPU)",
+                        block_count=24, embedding_length=2304, context_length=1048576,
+                        head_count=18, head_count_kv=2, key_length=128, value_length=128,
+                        feed_forward_length=6144, expert_feed_forward_length=768,
+                        expert_count=128, expert_used_count=8, tensor_count=704, expert_tensor_count=48,
+                        non_expert_bytes=1408 * _MIB, expert_bytes=6269 * _MIB,
+                        cpu_resident_tensor_count=1, cpu_resident_bytes=883 * _MIB, notes=[
+                            "BF16 token_embd.weight stays CPU-resident (883 MiB / 0.86 GiB, 0 MiB VRAM), "
+                            "leaving 7.50 GiB of GPU weights. The middle 12 layers loop 3x.",
+                            "Reserve --draft-mib 385 for the optional dspark-Inkling-2-Mini-Q8_0.gguf draft.",
+                        ])
+    if arch == "gemma4-gsq-iq2s":
+        full = [(i + 1) % 6 == 0 for i in range(30)]
+        return GgufInfo(arch, "Gemma-4 26B-A4B GSQ-RCO IQ2_S (8.09 GiB)",
+                        block_count=30, embedding_length=2816, context_length=131072, head_count=16,
+                        head_count_kv=[8 if f else 4 for f in full], key_length=256, value_length=256,
+                        sliding_window=[0 if f else 1024 for f in full], feed_forward_length=2112,
+                        expert_feed_forward_length=704, expert_count=128, expert_used_count=8,
+                        tensor_count=540, expert_tensor_count=90, non_expert_bytes=1664 * _MIB,
+                        expert_bytes=5948 * _MIB, cpu_resident_tensor_count=1, cpu_resident_bytes=672 * _MIB,
+                        notes=["token_embd.weight stays CPU-resident (672 MiB / 0.66 GiB, 0 MiB VRAM).",
+                               "For split per-layer embeddings, use --ple /path/to/gemma4-ple.gguf "
+                               "on supported builds (CPU/RAM lookup table, 0 MiB VRAM)."])
+    if arch in ("qwen38-27b-gsq-iq2xs", "qwen38-27b-gsq-iq3s-mtp"):
+        mtp = arch.endswith("-mtp")
+        if mtp:
+            label = "IQ3_S + MTP (11.29 GiB)"
+            notes = [
+                "ISTA-DASLab's task-lossless 3.50 bpw tier targets 16 GB+ GPUs or a 24 GB Apple Silicon M4 "
+                "(~16–18 GiB wired GPU budget, e.g. --vram-mib 16384).",
+                "GPU weights include the 15-tensor blk.64 MTP head (~332 MiB) for --spec-type draft-mtp.",
+                "IQ2_S token_embd.weight stays CPU-resident (265 MiB / 0.26 GiB, 0 MiB VRAM).",
+            ]
+        else:
+            label = "IQ2_XS (7.84 GiB)"
+            notes = [
+                "ISTA-DASLab quantizes token_embd.weight to IQ1_M (165 MiB / 0.16 GiB, CPU-resident, "
+                "0 MiB VRAM), leaving 7.68 GiB of dense GPU weights.",
+                "On 8 GiB Pascal, expect 1–3 layers on CPU with lean KV and compute reservations, "
+                "more with larger margins. Full placement targets 10–12 GiB+ GPUs or a 24 GB Apple Silicon M4.",
+            ]
+        return GgufInfo(arch, f"Qwen3.8-27B GSQ-RCO {label}", block_count=64, embedding_length=5120,
+                        context_length=262144, head_count=24, head_count_kv=[0, 0, 0, 4] * 16,
+                        key_length=256, value_length=256, feed_forward_length=17408,
+                        tensor_count=866 if mtp else 851, cpu_resident_tensor_count=1,
+                        non_expert_bytes=(11296 if mtp else 7863) * _MIB,
+                        cpu_resident_bytes=(265 if mtp else 165) * _MIB, notes=notes)
+    if arch == "glimmer-gsq-iq2xs":
+        return GgufInfo(arch, "Muse-Glimmer-1.5-30B GSQ-RCO IQ2_XS (10.24 GiB / 7.73 GiB GPU)",
+                        block_count=52, embedding_length=6656, context_length=65536, head_count=32,
+                        head_count_kv=2, key_length=128, value_length=128, feed_forward_length=14336,
+                        sliding_window=[2048, 2048, 2048, 0] * 13, tensor_count=731,
+                        non_expert_bytes=7916 * _MIB, cpu_resident_tensor_count=1,
+                        cpu_resident_bytes=2565 * _MIB, notes=[
+                            "llama.cpp keeps BF16 token_embd.weight CPU-resident (2,565 MiB / 2.51 GiB, "
+                            "0 MiB VRAM), leaving 7.73 GiB of GPU weights.",
+                            "On 8 GiB Pascal, --fit on moves a few layers to RAM for KV and compute headroom. "
+                            "12–16 GB GPUs or a 24 GB M4 can fit all weights and the optional "
+                            "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf draft (~1,796 MiB).",
+                        ])
     raise ValueError(f"unknown mock architecture {arch}")
 
 
@@ -400,6 +500,8 @@ class VramPlan:
     example_command: str
     warnings: list[str]
     architecture: dict[str, Any]
+    cpu_resident_mib: int = 0
+    notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-ready values without tokenizer or arbitrary GGUF metadata."""
@@ -423,6 +525,11 @@ def plan_vram(info: GgufInfo, *, vram_mib: int = 8192, ctx_size: int = 16384,
         # Allow a CUDA workspace plus scratch proportional to model width.
         compute_overhead_mib = 256 + 64 * math.ceil(info.embedding_length / 1024)
     scale = info.split_count / info.shards_found
+    cpu_resident = math.ceil(info.cpu_resident_mib * scale)
+    notes = info.notes.copy()
+    if cpu_resident and info.path:
+        notes.append("llama.cpp keeps token_embd and other lookup tables CPU-resident "
+                     "regardless of -ngl (0 MiB VRAM).")
     weights = math.ceil(info.non_expert_mib * scale)
     experts = math.ceil(info.expert_mib * scale)
     fixed = kv + compute_overhead_mib + safety_margin_mib + draft_mib
@@ -483,7 +590,7 @@ def plan_vram(info: GgufInfo, *, vram_mib: int = 8192, ctx_size: int = 16384,
         "expert_feed_forward_length", "expert_count", "expert_used_count", "head_count",
         "head_count_kv", "key_length", "value_length", "sliding_window", "sliding_window_pattern",
         "file_type", "alignment", "is_sharded", "shards_found", "split_count", "split_no",
-        "tensor_count", "expert_tensor_count", "non_expert_tensor_count")}
+        "tensor_count", "expert_tensor_count", "non_expert_tensor_count", "cpu_resident_tensor_count")}
     return VramPlan(
         name=info.name, arch=info.arch, is_moe=info.is_moe, vram_mib=vram_mib,
         ctx_size=ctx_size, kv_type=kv_type, cpu_cores=cpu_cores, non_expert_gpu_mib=gpu_weights,
@@ -492,7 +599,8 @@ def plan_vram(info: GgufInfo, *, vram_mib: int = 8192, ctx_size: int = 16384,
         draft_mib=draft_mib, draft_headroom_mib=headroom, available_for_experts_mib=available,
         recommended_moe_cache_mib=cache, recommended_ncmoe=ncmoe, recommended_load_mode=mode,
         recommended_cpu_share=share, fit_target_mib=target, recommended_flags=flags,
-        example_command=command, warnings=warnings, architecture=details)
+        example_command=command, warnings=warnings, architecture=details,
+        cpu_resident_mib=cpu_resident, notes=notes)
 
 
 def render_vram_plan(plan: VramPlan) -> str:
@@ -519,6 +627,10 @@ def render_vram_plan(plan: VramPlan) -> str:
         lines += [f"Expert weights (total)        {plan.expert_total_mib:>7} MiB",
                   f"Available for experts         {plan.available_for_experts_mib:>7} MiB",
                   f"Recommended MoE cache         {plan.recommended_moe_cache_mib:>7} MiB"]
-    lines += [f"Additional draft headroom     {plan.draft_headroom_mib:>7} MiB", ""]
+    lines.append(f"Additional draft headroom     {plan.draft_headroom_mib:>7} MiB")
+    if plan.cpu_resident_mib:
+        lines.append(f"CPU-resident weights          {plan.cpu_resident_mib:>7} MiB")
+    lines.append("")
+    lines.extend(f"Note — {note}" for note in plan.notes)
     lines.extend(f"Warning — {warning}" for warning in plan.warnings)
     return "\n".join([*lines, "Example command", plan.example_command])

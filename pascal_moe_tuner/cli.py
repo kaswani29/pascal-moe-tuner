@@ -17,6 +17,7 @@ from .gguf_inspect import (KV_TYPES, MOCK_ARCHES, inspect_gguf, mock_gguf_info,
                            plan_vram, render_vram_plan)
 from .hardware import detect_hardware, mock_hardware
 from .planner import ModelSpec, SearchSpaceConfig, plan_candidates_with_warnings
+from .rco import BPW_TIERS, build_heuristic_rco_profile, load_rco_allocation, render_rco_profile
 from .runner import CACHE_PATH, BenchmarkResult, LlamaServerRunner, MockLlamaServerRunner
 
 
@@ -62,6 +63,22 @@ def _parser() -> argparse.ArgumentParser:
     vram.add_argument("--draft-mib", type=_nonnegative, default=0)
     vram.add_argument("--cpu-cores", type=_positive, default=4)
     vram.add_argument("--json", action="store_true", help="emit the plan as JSON")
+
+    rco = commands.add_parser("rco-profile", help="generate llama-quantize tensor overrides")
+    source = rco.add_mutually_exclusive_group(required=True)
+    source.add_argument("allocation", nargs="?", help="local ISTA-DASLab .rco-allocation.txt file")
+    source.add_argument("--arch", choices=("moe", "dense"), help="use built-in role heuristics")
+    rco.add_argument("--target-bpw", type=float, choices=BPW_TIERS, help="heuristic tier (default 2.75)")
+    rco.add_argument("--granularity", choices=("compact", "exact", "role"),
+                     help="default compact for files, role for heuristics")
+    rco.add_argument("--include-fixed", action="store_true", help="include float norms, routers and biases")
+    rco.add_argument("--base-quant", metavar="TYPE", help="override the positional target quant")
+    rco.add_argument("--input-gguf", default="model-bf16.gguf", metavar="PATH", help="source GGUF in example")
+    rco.add_argument("--output-gguf", metavar="PATH", help="destination GGUF in example")
+    rco.add_argument("--imatrix", metavar="PATH", help="importance matrix in example")
+    output = rco.add_mutually_exclusive_group()
+    output.add_argument("--flags-only", action="store_true", help="print only shell-quoted --tensor-type flags")
+    output.add_argument("--json", action="store_true", help="emit the profile as JSON")
 
     tune = commands.add_parser("tune", help="benchmark a sequential search plan")
     tune.add_argument("--model", required=True, metavar="PATH", help="GGUF path on the server")
@@ -160,7 +177,8 @@ def _tune(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
     try:
         if args.command == "detect":
             hw = mock_hardware() if args.mock else detect_hardware(args.ssh_host)
@@ -185,6 +203,19 @@ def main(argv: list[str] | None = None) -> int:
             plan = plan_vram(info, vram_mib=args.vram_mib, ctx_size=args.ctx, kv_type=args.kv_type,
                              mmproj_mib=args.mmproj_mib, draft_mib=args.draft_mib, cpu_cores=args.cpu_cores)
             print(json.dumps(plan.to_dict(), indent=2) if args.json else render_vram_plan(plan))
+        elif args.command == "rco-profile":
+            options = dict(include_fixed=args.include_fixed, base_quant=args.base_quant,
+                           input_gguf=args.input_gguf, output_gguf=args.output_gguf, imatrix=args.imatrix)
+            if args.arch:
+                if args.granularity in ("compact", "exact"):
+                    parser.error("compact and exact granularity require an allocation file")
+                profile = build_heuristic_rco_profile(args.arch, args.target_bpw or 2.75, **options)
+            else:
+                if args.target_bpw is not None:
+                    parser.error("--target-bpw requires --arch")
+                profile = load_rco_allocation(args.allocation, granularity=args.granularity or "compact", **options)
+            print(json.dumps(profile.to_dict(), indent=2) if args.json else
+                  render_rco_profile(profile, flags_only=args.flags_only))
         elif args.command == "tune":
             return _tune(args)
         else:
