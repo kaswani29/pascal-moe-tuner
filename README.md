@@ -1,5 +1,7 @@
 # pascal-moe-tuner
 
+[![CI](https://github.com/kaswani29/pascal-moe-tuner/actions/workflows/ci.yml/badge.svg)](https://github.com/kaswani29/pascal-moe-tuner/actions/workflows/ci.yml)
+
 Find a fast `llama-server` configuration for a particular GGUF, GPU and context size. The tuner runs one candidate at a time, compares it with a baseline and writes the measurements, a Markdown report and a deployable `llama-swap.yaml` configuration.
 
 ![pascal-moe-tuner Pareto sweep and auto-exported llama-swap.yaml on EVGA GTX 1070 8 GB](assets/pareto_hero.png)
