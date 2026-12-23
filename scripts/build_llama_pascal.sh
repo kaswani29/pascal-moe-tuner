@@ -56,12 +56,19 @@ export CUDA_CACHE_PATH=${CUDA_CACHE_PATH:-/var/cache/llama-cuda}
 [[ $JOBS =~ ^[1-9][0-9]*$ ]] || die "JOBS must be a positive integer"
 
 if [[ ! -d "$LLAMA_DIR" ]]; then
-    git clone https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
-elif [[ ${UPDATE_LLAMA:-0} == 1 ]]; then
-    git -C "$LLAMA_DIR" pull --ff-only
+    git clone -- https://github.com/ggml-org/llama.cpp.git "$LLAMA_DIR"
+elif [[ ${UPDATE_LLAMA:-0} == 1 || -n ${LLAMA_REF:-} ]]; then
+    llama_real=$(cd "$LLAMA_DIR" && pwd -P)
+    git_top=$(git -C "$LLAMA_DIR" rev-parse --show-toplevel 2>/dev/null) || die "LLAMA_DIR is not a git repository"
+    [[ "$git_top" == "$llama_real" ]] || die "LLAMA_DIR must be its own git repository root, not nested inside $git_top"
+    if [[ ${UPDATE_LLAMA:-0} == 1 ]]; then
+        git -C "$LLAMA_DIR" pull --ff-only
+    fi
 fi
 if [[ -n ${LLAMA_REF:-} ]]; then
-    git -C "$LLAMA_DIR" checkout --detach "$LLAMA_REF"
+    [[ "$LLAMA_REF" != -* ]] || die "LLAMA_REF must not start with '-'"
+    commit=$(git -C "$LLAMA_DIR" rev-parse --verify --end-of-options "${LLAMA_REF}^{commit}") || die "Unknown LLAMA_REF: $LLAMA_REF"
+    git -C "$LLAMA_DIR" checkout --detach "$commit"
 fi
 [[ -f "$LLAMA_DIR/CMakeLists.txt" ]] || die "LLAMA_DIR must contain llama.cpp sources"
 if [[ -e "$LLAMA_DIR/.git" ]]; then

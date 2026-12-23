@@ -73,7 +73,7 @@ def _linkage(system: str, executor: CommandExecutor, which: BinaryResolver,
     tool = ["otool", "-L"] if system == "Darwin" else ["ldd"]
     binaries = {}
     libraries: set[str] = set()
-    missing, unknown = [], []
+    missing, unknown, missing_libs = [], [], []
     for name, explicit in (("llama-server", server), ("llama-cli", cli)):
         path = which(explicit if explicit is not None else name)
         if not path:
@@ -81,10 +81,15 @@ def _linkage(system: str, executor: CommandExecutor, which: BinaryResolver,
                 missing.append(explicit)
             continue
         output = executor([*tool, path])
+        unresolved = [m.group(1) for m in re.finditer(r"^\s*(\S+)\s*=>\s*not found\b", output, re.MULTILINE)]
+        if unresolved:
+            missing_libs.extend(unresolved)
         linked = sorted(set(re.findall(r"\b(libgomp|libomp)(?=\.|\s|$)", output)))
         if linked:
             libraries.update(linked)
             result = ", ".join(linked)
+        elif unresolved:
+            result = "missing shared libraries: " + ", ".join(unresolved)
         elif not output or re.search(r"not a dynamic executable|statically linked|not an object file",
                                      output, re.IGNORECASE):
             result = "linkage unknown"
@@ -93,7 +98,8 @@ def _linkage(system: str, executor: CommandExecutor, which: BinaryResolver,
             result = "native ggml_threadpool"
         binaries[name] = {"path": path, "linkage": result}
 
-    details = {"binaries": binaries, "missing": missing, "libraries": sorted(libraries)}
+    details = {"binaries": binaries, "missing": missing, "libraries": sorted(libraries),
+               "missing_libraries": sorted(set(missing_libs))}
     issues, advice = [], []
     if missing:
         issues.append("Missing or non-executable: " + ", ".join(missing))
@@ -101,6 +107,9 @@ def _linkage(system: str, executor: CommandExecutor, which: BinaryResolver,
     elif not binaries:
         issues.append("Neither llama-server nor llama-cli found on PATH.")
         advice.append("Pass --llama-server-bin PATH or build with -DGGML_OPENMP=OFF.")
+    if missing_libs:
+        issues.append("Unresolved shared libraries: " + ", ".join(sorted(set(missing_libs))))
+        advice.append("Check LD_LIBRARY_PATH or rebuild llama.cpp so all shared libraries resolve.")
     if unknown:
         issues.append(f"{tool[0]} could not determine linkage for " + ", ".join(unknown))
         advice.append("Check the binary format and dynamic dependencies manually.")
@@ -111,7 +120,7 @@ def _linkage(system: str, executor: CommandExecutor, which: BinaryResolver,
     elif "libomp" in libraries:
         issues.append("LLVM OpenMP (libomp) can spin while waiting.")
         advice.append(f"{_REBUILD} or set OMP_WAIT_POLICY=PASSIVE.")
-    status: Status = "fail" if missing else "warn" if issues else "pass"
+    status: Status = "fail" if (missing or missing_libs) else "warn" if issues else "pass"
     check = DoctorCheck("openmp_linkage", "OpenMP linkage", status,
                         " ".join(issues) or "Native ggml_threadpool, no OpenMP linkage.",
                         details, " ".join(advice) or None)

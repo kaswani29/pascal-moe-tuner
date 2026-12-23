@@ -28,6 +28,7 @@ _BLOCKS = {
     24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8),
     29: (256, 56), 30: (1, 2), 34: (256, 54), 35: (256, 66),  # IQ1_M, BF16, TQ
     39: (32, 17), 40: (64, 36),  # MXFP4, NVFP4
+    41: (128, 18), 42: (128, 36), 43: (1, 1), 143: (128, 28),  # Q1_0, Q2_0, F8_E4M3, PTQ1_0
 }
 KV_TYPES = {"f16": 1, "bf16": 30, "f32": 0, "q8_0": 8, "q4_0": 2, "q4_1": 3,
             "q5_0": 6, "q5_1": 7}
@@ -102,6 +103,18 @@ class GgufInfo:
         return self.non_expert_bytes / _MIB
 
 
+class _Budget:
+    """Shared resource cap across all shards of a single inspection."""
+
+    def __init__(self, bytes_left: int = 128 * _MIB, elements_left: int = 2_000_000,
+                 tensors_left: int = 1_000_000, max_shards: int = 64):
+        self.bytes_left = bytes_left
+        self.elements_left = elements_left
+        self.tensors_left = tensors_left
+        self.max_shards = max_shards
+        self.unknown_types: set[int] = set()
+
+
 class _Reader:
     """Buffer only bytes guaranteed to belong to the directory, never payload.
 
@@ -109,24 +122,23 @@ class _Reader:
     last refill on an unpadded stub therefore ends at or before the boundary.
     """
 
-    def __init__(self, stream: BinaryIO):
+    def __init__(self, stream: BinaryIO, budget: _Budget | None = None):
         self.stream = stream
         self.buf = b""
         self.pos = self.ahead = 0
-        self.bytes_left = 128 * _MIB
-        self.elements_left = 2_000_000
+        self.budget = budget or _Budget()
 
     def take(self, n: int) -> bytes:
         end = self.pos + n
         if end > len(self.buf):
             rest = self.buf[self.pos:]
             need = n - len(rest)
-            if need > self.bytes_left:
+            if need > self.budget.bytes_left:
                 raise ValueError("GGUF directory exceeds size limit")
-            chunk = self.stream.read(min(self.bytes_left, need + min(self.ahead, 65536)))
+            chunk = self.stream.read(min(self.budget.bytes_left, need + min(self.ahead, 65536)))
             if len(chunk) < need:
                 raise ValueError("truncated GGUF header, metadata or tensor info")
-            self.bytes_left -= len(chunk)
+            self.budget.bytes_left -= len(chunk)
             self.buf, self.pos, end = rest + chunk, 0, n
         start, self.pos = self.pos, end
         return self.buf[start:end]
@@ -169,9 +181,9 @@ class _Reader:
         element, count = struct.unpack("<IQ", self.take(12))
         if element > 12:
             raise ValueError(f"unknown GGUF array element type {element}")
-        if depth >= 16 or count > self.elements_left:
+        if depth >= 16 or count > self.budget.elements_left:
             raise ValueError("GGUF array exceeds nesting or element limit")
-        self.elements_left -= count
+        self.budget.elements_left -= count
         scalar = _SCALARS.get(element)
         if scalar:
             raw = self.take(count * scalar.size)
@@ -193,17 +205,43 @@ def is_lookup_tensor(name: str) -> bool:
     return name == "token_embd.weight" or "per_layer_token_embd" in name or "ngram" in name
 
 
-def _read_directory(path: Path) -> GgufInfo:
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_nonneg_int(name: str, value: Any, *, maximum: int | None = None) -> int:
+    if not _is_int(value) or value < 0 or (maximum is not None and value > maximum):
+        raise ValueError(f"invalid GGUF {name}")
+    return value
+
+
+def _validate_layer_value(name: str, value: Any, *, allow_none: bool = False) -> LayerValue | None:
+    if value is None and allow_none:
+        return None
+    if _is_int(value):
+        if value < 0:
+            raise ValueError(f"invalid GGUF {name}")
+        return value
+    if isinstance(value, list) and all(_is_int(v) and v >= 0 for v in value):
+        return value
+    raise ValueError(f"invalid GGUF {name}")
+
+
+def _read_directory(path: Path, budget: _Budget | None = None) -> GgufInfo:
+    if not path.is_file():
+        raise ValueError(f"GGUF path must be a regular file: {path}")
+    budget = budget or _Budget()
     # Raw file underneath our bounded buffer avoids implicit OS-stream read-ahead.
     with path.open("rb", buffering=0) as stream:
-        reader = _Reader(stream)
+        reader = _Reader(stream, budget)
         magic, version, tensors, keys = struct.unpack("<4sIQQ", reader.take(24))
         if magic != b"GGUF":
             raise ValueError("invalid GGUF magic")
         if version != 3:
             raise ValueError(f"unsupported GGUF version {version}, expected 3")
-        if keys > 100_000 or tensors > 1_000_000:
+        if keys > 100_000 or tensors > budget.tensors_left:
             raise ValueError("GGUF directory entry count exceeds limit")
+        budget.tensors_left -= tensors
         info = GgufInfo(arch="", path=str(path), tensor_count=tensors)
         for left in reversed(range(keys)):
             reader.ahead = tensors * 32 + left * 13
@@ -214,10 +252,9 @@ def _read_directory(path: Path) -> GgufInfo:
                 info.metadata[key] = value
         info.split_count = info.metadata.get("split.count", 1)
         info.split_no = info.metadata.get("split.no", 0)
-        if not (isinstance(info.split_count, int) and 1 <= info.split_count <= 65535
-                and isinstance(info.split_no, int) and 0 <= info.split_no < info.split_count):
+        if not (_is_int(info.split_count) and 1 <= info.split_count <= 65535
+                and _is_int(info.split_no) and 0 <= info.split_no < info.split_count):
             raise ValueError("invalid GGUF split count or shard number")
-        unknown = set()
         for left in reversed(range(tensors)):
             reader.ahead = left * 32
             name = reader.string()
@@ -227,9 +264,12 @@ def _read_directory(path: Path) -> GgufInfo:
             *dims, kind, _offset = struct.unpack(f"<{rank}QIQ", reader.take(8 * rank + 12))
             if not all(dims):
                 raise ValueError("invalid zero GGUF tensor dimension")
-            if kind not in _BLOCKS and kind not in unknown:
-                unknown.add(kind)
-                info.warnings.append(f"Unknown GGML type {kind}. Estimating its tensors as F32.")
+            if kind not in _BLOCKS and kind not in budget.unknown_types:
+                budget.unknown_types.add(kind)
+                if len(budget.unknown_types) <= 8:
+                    info.warnings.append(f"Unknown GGML type {kind}. Estimating its tensors as F32.")
+                elif len(budget.unknown_types) == 9:
+                    info.warnings.append("Additional unknown GGML types omitted; estimating them as F32.")
             size = _row_bytes(dims[0], kind) * math.prod(dims[1:])
             if is_lookup_tensor(name):
                 info.cpu_resident_tensor_count += 1
@@ -249,19 +289,26 @@ def inspect_gguf(path: str | Path, *, discover_shards: bool = True) -> GgufInfo:
     the metadata dictionary. They are unrelated to model placement.
     """
     path = Path(path)
-    info = _read_directory(path)
+    budget = _Budget()
+    info = _read_directory(path, budget)
     match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf", path.name)
     if discover_shards and info.is_sharded and match:
         prefix, number, total = match.groups()
         if int(total) != info.split_count or int(number) != info.split_no + 1:
             raise ValueError("GGUF filename disagrees with shard metadata")
         pattern = re.compile(re.escape(prefix) + rf"-(\d{{5}})-of-{total}\.gguf")
+        siblings = []
         for sibling in path.parent.iterdir():
             part = pattern.fullmatch(sibling.name)
             if not part or sibling == path or not 1 <= int(part[1]) <= info.split_count:
                 continue
-            other = _read_directory(sibling)
-            if other.split_count != info.split_count or other.split_no != int(part[1]) - 1:
+            siblings.append((int(part[1]), sibling))
+        siblings.sort(key=lambda item: item[0])
+        if len(siblings) + 1 > budget.max_shards:
+            raise ValueError(f"GGUF shard count exceeds limit ({budget.max_shards})")
+        for shard_num, sibling in siblings:
+            other = _read_directory(sibling, budget)
+            if other.split_count != info.split_count or other.split_no != shard_num - 1:
                 raise ValueError(f"inconsistent GGUF shard metadata in {sibling.name}")
             # Often only the first shard carries the architecture and tokenizer.
             for key, value in other.metadata.items():
@@ -274,21 +321,50 @@ def inspect_gguf(path: str | Path, *, discover_shards: bool = True) -> GgufInfo:
             info.cpu_resident_bytes += other.cpu_resident_bytes
             info.non_expert_bytes += other.non_expert_bytes
             info.expert_bytes += other.expert_bytes
-            info.warnings.extend(w for w in other.warnings if w not in info.warnings)
+            info.warnings.extend(other.warnings)
     if info.shards_found < info.split_count:
         info.warnings.append(f"Only {info.shards_found}/{info.split_count} shards inspected. "
                              "VRAM estimates extrapolate weight totals assuming equal shard composition.")
     meta = info.metadata
-    info.arch = meta.get("general.architecture", "unknown")
-    info.name = meta.get("general.name", path.stem)
-    info.file_type = meta.get("general.file_type")
-    info.alignment = meta.get("general.alignment", 32)
-    for key in ("block_count", "embedding_length", "context_length", "feed_forward_length",
-                "expert_feed_forward_length", "expert_count", "expert_used_count",
-                "attention.head_count", "attention.head_count_kv", "attention.key_length",
-                "attention.value_length", "attention.sliding_window", "attention.sliding_window_pattern"):
-        if f"{info.arch}.{key}" in meta:
-            setattr(info, key.split(".")[-1], meta[f"{info.arch}.{key}"])
+    arch = meta.get("general.architecture", "unknown")
+    name = meta.get("general.name", path.stem)
+    if not isinstance(arch, str) or not isinstance(name, str):
+        raise ValueError("invalid GGUF architecture or model name")
+    info.arch = arch
+    info.name = name
+    file_type = meta.get("general.file_type")
+    if file_type is not None:
+        _validate_nonneg_int("general.file_type", file_type)
+    info.file_type = file_type
+    info.alignment = _validate_nonneg_int("general.alignment", meta.get("general.alignment", 32))
+    scalar_fields = (
+        ("block_count", 65536),
+        ("embedding_length", 1_000_000),
+        ("context_length", 100_000_000),
+        ("expert_count", 65536),
+        ("expert_used_count", 65536),
+    )
+    for key, maximum in scalar_fields:
+        full_key = f"{info.arch}.{key}"
+        if full_key in meta:
+            setattr(info, key, _validate_nonneg_int(full_key, meta[full_key], maximum=maximum))
+    if info.expert_count and info.expert_used_count > info.expert_count:
+        raise ValueError("invalid GGUF expert_used_count exceeds expert_count")
+    layer_fields = (
+        ("feed_forward_length", False),
+        ("expert_feed_forward_length", False),
+        ("attention.head_count", False),
+        ("attention.head_count_kv", True),
+        ("attention.key_length", True),
+        ("attention.value_length", True),
+        ("attention.sliding_window", False),
+        ("attention.sliding_window_pattern", False),
+    )
+    for key, allow_none in layer_fields:
+        full_key = f"{info.arch}.{key}"
+        if full_key in meta:
+            setattr(info, key.split(".")[-1],
+                    _validate_layer_value(full_key, meta[full_key], allow_none=allow_none))
     return info
 
 
@@ -422,7 +498,7 @@ def _layer(value: LayerValue, i: int, count: int) -> int:
         if len(value) != count:
             raise ValueError(f"expected {count} layer values, got {len(value)}")
         value = value[i]
-    if not isinstance(value, int) or value < 0:
+    if not _is_int(value) or value < 0:
         raise ValueError("expected nonnegative integer layer metadata")
     return value
 
@@ -517,6 +593,12 @@ def plan_vram(info: GgufInfo, *, vram_mib: int = 8192, ctx_size: int = 16384,
         raise ValueError("VRAM, context size and CPU cores must be positive")
     if min(mmproj_mib, draft_mib, safety_margin_mib, compute_overhead_mib or 0) < 0:
         raise ValueError("memory reservations must be nonnegative")
+    _validate_nonneg_int("embedding_length", info.embedding_length, maximum=1_000_000)
+    _validate_nonneg_int("context_length", info.context_length, maximum=100_000_000)
+    _validate_nonneg_int("expert_count", info.expert_count, maximum=65536)
+    _validate_nonneg_int("expert_used_count", info.expert_used_count, maximum=65536)
+    if info.expert_count and info.expert_used_count > info.expert_count:
+        raise ValueError("invalid GGUF expert_used_count exceeds expert_count")
     warnings = info.warnings.copy()
     if info.context_length and ctx_size > info.context_length:
         warnings.append(f"Requested context exceeds the model's {info.context_length} trained tokens.")

@@ -115,15 +115,16 @@ def plan_candidates_with_warnings(
     warnings = []
     modes = cfg.load_modes or (None,)
 
-    def extra(flag: str) -> str | None:
+    def extra(*flag_names: str) -> str | None:
         for i, arg in reversed(list(enumerate(model.extra_args))):
-            if arg.startswith(flag + "="):
-                return arg.split("=", 1)[1]
-            if arg == flag and i + 1 < len(model.extra_args):
-                return model.extra_args[i + 1]
+            for flag in flag_names:
+                if arg.startswith(flag + "="):
+                    return arg.split("=", 1)[1]
+                if arg == flag and i + 1 < len(model.extra_args):
+                    return model.extra_args[i + 1]
         return None
 
-    fixed_mode = extra("-lm") or extra("--load-mode")
+    fixed_mode = extra("-lm", "--load-mode")
     fixed_share = extra("--moe-cache-cpu-share")
 
     def add(cache: int | None = None, share: float | None = None,
@@ -168,9 +169,9 @@ def plan_candidates_with_warnings(
         if fit is not None:
             # Auto-fit can move main weights to RAM, but the draft and KV still need room.
             main_weights = min(main_weights, max(0, free - fit))
-        estimate = main_weights + kv + (model.draft_size_mib if model.draft_model_path else 0)
+        main_weights = max(0, main_weights - (n or 0) * 48)
         # CPU share changes how cache misses are served, not the GPU allocation.
-        estimate += (cache or 0) - (n or 0) * 48
+        estimate = main_weights + kv + (model.draft_size_mib if model.draft_model_path else 0) + (cache or 0)
         plan.append(TuneCandidate(
             "baseline" if baseline else f"c{len(plan):03d}", label, baseline, flags,
             offload or "--no-mmproj-offload" in model.extra_args, cache, effective_share, n, spec,

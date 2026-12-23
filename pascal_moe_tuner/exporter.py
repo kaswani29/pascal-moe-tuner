@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 from typing import Iterable
@@ -12,11 +15,40 @@ from .hardware import HardwareProfile
 from .planner import ModelSpec, TuneCandidate
 from .runner import CACHE_SIZE, OPENMP_ENV, BenchmarkResult, TuneReport, server_command
 
+_SWAP_MACRO = re.compile(r"\$\{[^}]*\}")
+
+
+def atomic_write_text(path: str | Path, text: str) -> None:
+    target = Path(path)
+    if target.is_symlink():
+        raise PermissionError(f"refusing to write through symlink: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _yaml_quote(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("YAML value contains invalid Unicode surrogate") from exc
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _reject_macro(name: str, value: str) -> str:
+    if _SWAP_MACRO.search(value):
+        raise ValueError(f"{name} must not contain llama-swap macro syntax (${{...}})")
+    return value
+
 
 def save_json_report(report: TuneReport, path: str | Path) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(asdict(report), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    atomic_write_text(path, json.dumps(asdict(report), indent=2, allow_nan=False) + "\n")
 
 
 def load_json_report(path: str | Path) -> TuneReport:
@@ -52,9 +84,17 @@ def _deployment(report: TuneReport, binary: str | None = None) -> str:
     winner = report.winner
     if winner is None:
         raise ValueError("no successful winner to export")
+    sentinel = "\x00LLAMA_SWAP_PORT\x00"
     argv = server_command(report.model, winner.candidate, binary or report.llama_server_bin,
-                          report.host, "${PORT}")
-    return " ".join(arg if arg == "${PORT}" else shlex.quote(arg) for arg in argv)
+                          report.host, sentinel)
+    quoted = []
+    for arg in argv:
+        if arg == sentinel:
+            quoted.append("${PORT}")
+        else:
+            _reject_macro("command argument", arg)
+            quoted.append(shlex.quote(arg))
+    return " ".join(quoted)
 
 
 def render_markdown_report(report: TuneReport) -> str:
@@ -127,13 +167,14 @@ def generate_llama_swap_yaml(report: TuneReport, *, llama_server_bin: str | None
                              cuda_cache_path: str | None = None, model_alias: str | None = None,
                              health_check_timeout: int = 300, proxy: str | None = None,
                              ttl: int | None = None, aliases: Iterable[str] = ()) -> str:
-    """JSON string literals are valid YAML double-quoted scalars, including escapes."""
+    """JSON string literals (UTF-8) are valid YAML 1.2 double-quoted scalars."""
     if health_check_timeout <= 0 or (ttl is not None and ttl < 0):
         raise ValueError("invalid timeout or TTL")
-    quote = json.dumps
-    cache = cuda_cache_path or report.cuda_cache_path
+    quote = _yaml_quote
+    cache = _reject_macro("cuda_cache_path", cuda_cache_path or report.cuda_cache_path)
+    key_name = _reject_macro("model_alias", model_alias or report.model.name)
     lines = [f"healthCheckTimeout: {health_check_timeout}", "models:",
-             f"  {quote(model_alias or report.model.name)}:",
+             f"  {quote(key_name)}:",
              "    env:", f"      - {quote('CUDA_CACHE_PATH=' + cache)}",
              f"      - {quote(f'CUDA_CACHE_MAXSIZE={CACHE_SIZE}')}",
              *(f"      - {quote(setting)}" for setting in OPENMP_ENV),
@@ -142,7 +183,7 @@ def generate_llama_swap_yaml(report: TuneReport, *, llama_server_bin: str | None
         lines.append(f"    proxy: {quote(proxy)}")
     if ttl is not None:
         lines.append(f"    ttl: {ttl}")
-    names = list(aliases)
+    names = [_reject_macro("alias", name) for name in aliases]
     if names:
         lines.append("    aliases:")
         lines.extend(f"      - {quote(name)}" for name in names)

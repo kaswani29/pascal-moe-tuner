@@ -163,7 +163,10 @@ def detect_hardware(ssh_host: str | None = None, executor: CommandExecutor = exe
         cpu = parse_fields(query("env", "LC_ALL=C", "lscpu"))
         model = cpu.get("Model name", "unknown")
         threads = int(cpu.get("CPU(s)", "1"))
-        cores = threads // max(1, int(cpu.get("Thread(s) per core", "1")))
+        if "Core(s) per socket" in cpu:
+            cores = int(cpu["Core(s) per socket"]) * max(1, int(cpu.get("Socket(s)", "1")))
+        else:
+            cores = threads // max(1, int(cpu.get("Thread(s) per core", "1")))
         mem = parse_fields(query("cat", "/proc/meminfo"))
         total = int(mem["MemTotal"].split()[0]) // 1024
         available = int(mem.get("MemAvailable", mem.get("MemFree", "0")).split()[0]) // 1024

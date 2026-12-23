@@ -239,7 +239,7 @@ class RunnerTests(unittest.TestCase):
             response.status = 200
             return response
 
-        with patch("urllib.request.urlopen", side_effect=urlopen):
+        with patch("urllib.request.OpenerDirector.open", side_effect=urlopen):
             runner = LlamaServerRunner(self.hw, runs=1, process_launcher=lambda argv: self.proc,
                                        telemetry_sampler=lambda: TelemetrySample(8900, 150), poll_interval=0.001)
             row = runner.run_candidate(self.model, self.plan[0])
@@ -257,7 +257,7 @@ class RunnerTests(unittest.TestCase):
             raise urllib.error.HTTPError(request.full_url, 500, "failure", {},
                                          io.BytesIO(b'{"error":"failed to allocate CUDA buffer"}'))
 
-        with patch("urllib.request.urlopen", side_effect=urlopen):
+        with patch("urllib.request.OpenerDirector.open", side_effect=urlopen):
             runner = LlamaServerRunner(self.hw, process_launcher=lambda argv: self.proc,
                                        telemetry_sampler=lambda: TelemetrySample(None, None))
             row = runner.run_candidate(self.model, self.plan[0])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
@@ -158,7 +159,7 @@ def _launch(argv: list[str]) -> subprocess.Popen[str]:
 
 
 _OOM = re.compile(r"out of memory|cudaMalloc.*?fail|failed to allocate|"
-                  r"ggml_backend_cuda_buffer_type_alloc_buffer|\bOOM\b|"
+                  r"ggml_backend_cuda_buffer_type_alloc_buffer|\bOOM(?:[:\s]+(?:error|kill|crash|abort))|"
                   r"cudaErrorMemoryAllocation|cannot allocate memory", re.I)
 
 
@@ -214,15 +215,47 @@ def _stop(proc: Process, remote: bool) -> int:
         return proc.wait()
 
 
+MAX_HTTP_BYTES = 16 * 1024 * 1024
+_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+
+
+def _normalize_host(host: str) -> str:
+    if not isinstance(host, str) or not host or any(ord(c) <= 32 for c in host):
+        raise ValueError("invalid bind host")
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        return str(ipaddress.ip_address(bare))
+    except ValueError:
+        if not _HOST_RE.fullmatch(bare):
+            raise ValueError(f"invalid bind host {host!r}") from None
+        return bare
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError(f"refusing HTTP redirect ({code}) from llama-server endpoint")
+
+
 def _http(url: str, payload: Json | None, timeout: float) -> Json:
     body = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(MAX_HTTP_BYTES + 1)
+            if len(raw) > MAX_HTTP_BYTES:
+                raise RuntimeError("HTTP response exceeds maximum size limit")
             if payload is None and response.status == 200:
-                return {"status": "ok"}
-            return json.loads(raw)
+                if not raw.strip():
+                    return {"status": "ok"}
+                parsed = json.loads(raw)
+                if not isinstance(parsed, dict):
+                    raise ValueError("unexpected non-object /health response")
+                return parsed
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError("unexpected non-object JSON response")
+            return parsed
     except urllib.error.HTTPError as exc:
         with exc:
             raise RuntimeError(f"HTTP {exc.code}: {exc.read(4096).decode(errors='replace')}") from exc
@@ -257,8 +290,12 @@ def _rate(response: Json, prefix: str) -> float:
     timing = response.get("timings", response)
     rate = timing.get(prefix + "_per_second")
     if rate is None and timing.get(prefix + "_ms"):
-        rate = 1000 * timing.get(prefix + "_n", 0) / timing[prefix + "_ms"]
-    if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
+        n_val = timing.get(prefix + "_n", 0)
+        ms_val = timing[prefix + "_ms"]
+        if isinstance(n_val, bool) or isinstance(ms_val, bool):
+            raise ValueError(f"missing or invalid {prefix} timing")
+        rate = 1000 * n_val / ms_val
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
         raise ValueError(f"missing or invalid {prefix} timing")
     return float(rate)
 
@@ -317,6 +354,7 @@ class LlamaServerRunner:
             raise ValueError("prompt mode must be novel, repeat or both")
         self.prompt_mode = prompt_mode
         self.hardware = hardware
+        host = _normalize_host(host)
         self.binary, self.host, self.port = llama_server_bin, host, port
         self.ssh_host, self.cuda_cache_path = ssh_host, cuda_cache_path
         self.runs, self.pp_tokens, self.dry_run = runs, pp_tokens, dry_run
@@ -325,7 +363,7 @@ class LlamaServerRunner:
         self.launch, self.http = process_launcher, http_client
         gpu = hardware.primary_gpu
         self.sampler = telemetry_sampler or (lambda: sample_gpu(gpu.index if gpu else 0, ssh_host))
-        target = "127.0.0.1" if ssh_host or host == "0.0.0.0" else host
+        target = "127.0.0.1" if ssh_host or host in ("0.0.0.0", "::") else host
         if ":" in target:
             target = f"[{target}]"
         self.url = f"http://{target}:{port}"
@@ -337,7 +375,7 @@ class LlamaServerRunner:
                 *openmp, *args]
         if not self.ssh_host:
             return args
-        target = "127.0.0.1" if self.host == "0.0.0.0" else self.host
+        target = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
         if ":" in target:
             target = f"[{target}]"
         forward = f"127.0.0.1:{self.port}:{target}:{self.port}"
@@ -403,7 +441,10 @@ class LlamaServerRunner:
         if self.pp_tokens:
             reply = completion(" hello" * self.pp_tokens, 1)
             result.pp_tok_s = _rate(reply, "prompt")
-            result.pp_tokens = reply.get("timings", reply).get("prompt_n", self.pp_tokens)
+            raw_prompt_n = reply.get("timings", reply).get("prompt_n", self.pp_tokens)
+            if isinstance(raw_prompt_n, bool) or not isinstance(raw_prompt_n, int) or raw_prompt_n < 0:
+                raise ValueError("invalid prompt_n timing")
+            result.pp_tokens = raw_prompt_n
 
     def _benchmark(self, result: BenchmarkResult) -> None:
         samples: list[TelemetrySample] = []

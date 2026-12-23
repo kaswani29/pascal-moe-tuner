@@ -96,7 +96,7 @@ def _role(name: str, mtp_block: int | None) -> str:
         return "norms_and_routers"
     if "_shexp" in name or "shared_expert" in name:
         return "shared_exp"
-    if "ffn_down_exps" in name:
+    if "ffn_down_exps" in name or re.search(r"\.experts\.\d+\.down(?:_proj)?\.", name):
         return "ffn_down_exps"
     if re.search(r"ffn_(?:gate_up|gate|up)_exps|\.experts\.", name):
         return "ffn_gate_up_exps"
@@ -122,8 +122,13 @@ def _header(line: str, metadata: dict[str, Any]) -> None:
     elif key == "tensor count" and value.isdecimal():
         metadata["declared_tensor_count"] = int(value)
     elif key == "quant-type counts":
-        metadata["declared_quant_counts"] = {
-            q.upper(): int(n) for q, n in re.findall(r"(\w+)\s*=\s*(\d+)", value)}
+        parsed_counts = {}
+        for part in value.split(","):
+            q_name, sep, q_num = part.partition("=")
+            q_name, q_num = q_name.strip(), q_num.strip()
+            if sep and re.fullmatch(r"\w+", q_name) and q_num.isdecimal():
+                parsed_counts[q_name.upper()] = int(q_num)
+        metadata["declared_quant_counts"] = parsed_counts
     measured = re.search(r"\bmeasured(?: bpw)?\s*:\s*(\d+(?:\.\d+)?)", line, re.I)
     if measured:
         metadata["measured_bpw"] = float(measured[1])
@@ -244,9 +249,15 @@ def parse_rco_allocation(text: str, *, granularity: str = "compact", include_fix
                       warnings=warnings, input_gguf=input_gguf, output_gguf=output_gguf, imatrix=imatrix)
 
 
+MAX_ALLOCATION_BYTES = 16 * 1024 * 1024
+
+
 def load_rco_allocation(path: str | Path, **options: Any) -> RcoProfile:
     """Load an allocation from a local text file."""
-    return parse_rco_allocation(Path(path).read_text(encoding="utf-8-sig"), **options)
+    target = Path(path)
+    if target.stat().st_size > MAX_ALLOCATION_BYTES:
+        raise ValueError(f"RCO allocation file exceeds {MAX_ALLOCATION_BYTES // (1024 * 1024)} MiB limit")
+    return parse_rco_allocation(target.read_text(encoding="utf-8-sig"), **options)
 
 
 # Columns follow BPW_TIERS. These are starting points, not measured allocations.

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import __version__
 from .doctor import render_doctor_report, run_doctor
-from .exporter import (generate_llama_swap_yaml, load_json_report,
+from .exporter import (atomic_write_text, generate_llama_swap_yaml, load_json_report,
                        render_markdown_report, save_json_report)
 from .gguf_inspect import (KV_TYPES, MOCK_ARCHES, inspect_gguf, mock_gguf_info,
                            plan_vram, render_vram_plan)
@@ -123,12 +123,17 @@ def _write(text: str, path: Path | None) -> None:
     if path is None:
         sys.stdout.write(text)
     else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        atomic_write_text(path, text)
         print(f"Wrote {path}")
 
 
 def _tune(args: argparse.Namespace) -> int:
+    json_target = args.json_out or args.out_dir / "report.json"
+    md_target = args.md_out or args.out_dir / "report.md"
+    swap_target = args.swap_out or args.out_dir / "llama-swap.yaml"
+    resolved_targets = [p.resolve() for p in (json_target, md_target, swap_target)]
+    if len(set(resolved_targets)) != 3:
+        raise ValueError("output paths (--json-out, --md-out, --swap-out) must be distinct files")
     if args.draft_size_mib and not args.draft_model:
         raise ValueError("--draft-size-mib requires --draft-model")
     if args.pp_tokens and args.pp_tokens + 2 > args.ctx_size:
@@ -163,13 +168,12 @@ def _tune(args: argparse.Namespace) -> int:
 
     report = runner.run(model, plan, on_result=progress)
     report.warnings.extend(warnings)
-    target = args.json_out or args.out_dir / "report.json"
-    save_json_report(report, target)
-    print(f"Wrote {target}")
-    _write(render_markdown_report(report), args.md_out or args.out_dir / "report.md")
+    save_json_report(report, json_target)
+    print(f"Wrote {json_target}")
+    _write(render_markdown_report(report), md_target)
     if report.winner:
         print(f"Winner {report.winner_id} — {report.winner.tg_tok_s_median:.2f} tg tok/s")
-        _write(generate_llama_swap_yaml(report), args.swap_out or args.out_dir / "llama-swap.yaml")
+        _write(generate_llama_swap_yaml(report), swap_target)
     elif not args.dry_run:
         print("No successful candidate. No swap configuration written.", file=sys.stderr)
         return 1
