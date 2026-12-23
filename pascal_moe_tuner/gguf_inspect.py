@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
-from .planner import unsafe_lm_cpu_share
+from .planner import LM_CPU_SHARE_RISK, unsafe_lm_cpu_share
 
 _MIB = 1 << 20
 _SCALARS = {i: struct.Struct("<" + fmt) for i, fmt in enumerate("BbHhIif?xxQqd")
@@ -31,7 +31,7 @@ _BLOCKS = {
 }
 KV_TYPES = {"f16": 1, "bf16": 30, "f32": 0, "q8_0": 8, "q4_0": 2, "q4_1": 3,
             "q5_0": 6, "q5_1": 7}
-MOCK_ARCHES = ("gemma4", "qwen4", "nemochonk", "dense")
+MOCK_ARCHES = ("gemma4", "qwen4", "nemochonk", "dense", "muse-glimmer-8gb", "loyal-6gb")
 LayerValue = int | list[int]
 
 
@@ -275,7 +275,10 @@ def inspect_gguf(path: str | Path, *, discover_shards: bool = True) -> GgufInfo:
 
 
 def mock_gguf_info(arch: str) -> GgufInfo:
-    """Return an illustrative whole-model fixture, with sizes in the Q4 range."""
+    """Return an illustrative whole-model fixture.
+
+    Muse Glimmer uses 6.95 GiB IQ2_XXS_RXS weights. The GSQ-RCO variant is 7.40 GiB.
+    """
     if arch == "gemma4":
         full = [(i + 1) % 6 == 0 for i in range(48)]
         return GgufInfo(arch, "Gemma-4 MoE", block_count=48, embedding_length=3072,
@@ -302,6 +305,15 @@ def mock_gguf_info(arch: str) -> GgufInfo:
         return GgufInfo(arch, "Dense-8B", block_count=32, embedding_length=4096,
                         context_length=8192, head_count=32, head_count_kv=8,
                         feed_forward_length=14336, tensor_count=291, non_expert_bytes=4608 * _MIB)
+    if arch == "muse-glimmer-8gb":
+        return GgufInfo(arch, "Muse Glimmer 29.6B IQ2_XXS_RXS", block_count=52, embedding_length=4096,
+                        context_length=65536, head_count=32, head_count_kv=2, key_length=128, value_length=128,
+                        sliding_window=[2048, 2048, 2048, 0] * 13, feed_forward_length=14336,
+                        tensor_count=471, non_expert_bytes=7117 * _MIB)
+    if arch == "loyal-6gb":
+        return GgufInfo(arch, "Loyal 26.9B rotated ternary TQ1_0", block_count=48, embedding_length=4096,
+                        context_length=65536, head_count=32, head_count_kv=4, key_length=128, value_length=128,
+                        feed_forward_length=14336, tensor_count=435, non_expert_bytes=5878 * _MIB)
     raise ValueError(f"unknown mock architecture {arch}")
 
 
@@ -447,6 +459,8 @@ def plan_vram(info: GgufInfo, *, vram_mib: int = 8192, ctx_size: int = 16384,
                 mode, share = "none", 0.5
                 if unsafe_lm_cpu_share(cpu_cores, mode, share):
                     share = 0.0
+                    warnings.append(f"Selected --moe-cache-cpu-share 0.0 with -lm none on {cpu_cores} cores "
+                                    f"because {LM_CPU_SHARE_RISK}.")
             elif experts:
                 warnings.append("Less than 128 MiB available for a GPU expert cache. Use CPU experts.")
     headroom = max(0, available - cache - resident)

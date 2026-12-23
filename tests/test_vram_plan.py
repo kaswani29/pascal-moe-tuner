@@ -21,7 +21,7 @@ class VramTests(unittest.TestCase):
         return output.getvalue()
 
     def test_mock_cli_and_budget(self):
-        for arch in ("gemma4", "qwen4", "nemochonk", "dense"):
+        for arch in ("gemma4", "qwen4", "nemochonk", "dense", "muse-glimmer-8gb", "loyal-6gb"):
             with self.subTest(arch=arch):
                 info = mock_gguf_info(arch)
                 plan = plan_vram(info, cpu_cores=4)
@@ -34,7 +34,7 @@ class VramTests(unittest.TestCase):
                 self.assertEqual(info.is_sharded, arch in ("qwen4", "nemochonk"))
                 self.assertEqual(plan.non_expert_gpu_mib + plan.kv_cache_mib + plan.compute_overhead_mib
                                  + plan.available_for_experts_mib + plan.safety_margin_mib, 8192)
-                if arch == "dense":
+                if arch in ("dense", "muse-glimmer-8gb", "loyal-6gb"):
                     self.assertEqual(plan.expert_total_mib, 0)
                     self.assertIsNone(plan.recommended_cpu_share)
                     self.assertNotIn("-ncmoe", plan.recommended_flags)
@@ -42,6 +42,43 @@ class VramTests(unittest.TestCase):
                     self.assertGreater(plan.recommended_moe_cache_mib, 0)
                     self.assertIn("--moe-cache-mib", plan.recommended_flags)
                     self.assertGreater(plan.recommended_ncmoe, 0)
+
+    def test_muse_glimmer_windowed_kv(self):
+        info = mock_gguf_info("muse-glimmer-8gb")
+        self.assertFalse(info.is_moe)
+        self.assertEqual(info.non_expert_mib, 7117)
+        self.assertEqual(info.sliding_window, [2048, 2048, 2048, 0] * 13)
+        for ctx, expected, headroom in ((32768, 263, 300), (65536, 484, 79)):
+            with self.subTest(ctx=ctx):
+                # 13 full and 39 windowed layers, each storing K and V in 34-byte Q8_0 blocks.
+                positions = 13 * ctx + 39 * 2048
+                self.assertEqual(estimate_kv_cache_mib(info, ctx, "q8_0"),
+                                 positions * 2 * 2 * (128 // 32) * 34 / 2**20)
+                plan = plan_vram(info, ctx_size=ctx, safety_margin_mib=0)
+                self.assertEqual(plan.kv_cache_mib, expected)
+                self.assertEqual(plan.non_expert_gpu_mib, info.non_expert_mib)
+                self.assertEqual(plan.draft_headroom_mib, headroom)
+
+    def test_loyal_weight_headroom(self):
+        info = mock_gguf_info("loyal-6gb")
+        self.assertFalse(info.is_moe)
+        self.assertEqual(info.non_expert_mib, 5878)
+        plan = plan_vram(info, vram_mib=8192)
+        self.assertEqual(plan.non_expert_gpu_mib, info.non_expert_mib)
+        self.assertGreater(plan.vram_mib - info.non_expert_mib, 2 * 1024)
+
+    def test_cpu_share_warning_only_for_guarded_cache(self):
+        info = mock_gguf_info("nemochonk")
+        small = plan_vram(info, cpu_cores=6)
+        self.assertEqual(small.recommended_cpu_share, 0.0)
+        self.assertIn("--moe-cache-cpu-share 0.0", small.example_command)
+        for part in ("--moe-cache-cpu-share 0.0", "kcompactd0", "libgomp", "cpu_share=0.95",
+                     "54.7% -> 37.5%", "83.6% -> 68.2%"):
+            self.assertIn(part, " ".join(small.warnings))
+        large = plan_vram(info, cpu_cores=7)
+        self.assertEqual(large.recommended_cpu_share, 0.5)
+        self.assertNotIn("libgomp", " ".join(large.warnings))
+        self.assertNotIn("libgomp", " ".join(plan_vram(info, vram_mib=128).warnings))
 
     def test_real_cli_and_quoting(self):
         with tempfile.TemporaryDirectory() as folder:

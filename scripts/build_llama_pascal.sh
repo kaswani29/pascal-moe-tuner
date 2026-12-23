@@ -5,6 +5,14 @@ set -euo pipefail
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 require_tool() { command -v "$1" >/dev/null 2>&1 || die "Missing tool: $1"; }
 
+openmp=OFF
+for arg in "$@"; do
+    case "$arg" in
+        --with-openmp) openmp=ON ;;
+        *) die "Unknown option: $arg" ;;
+    esac
+done
+
 if [[ -n ${CUDA_HOME:-} ]]; then
     export PATH="$CUDA_HOME/bin:$PATH"
     nvcc="$CUDA_HOME/bin/nvcc"
@@ -65,6 +73,7 @@ cmake -S "$LLAMA_DIR" -B "$BUILD_DIR" -G "$generator" \
     -DGGML_CUDA=ON \
     -DCMAKE_CUDA_ARCHITECTURES=61 \
     -DGGML_CUDA_FA_ALL_QUANTS=ON \
+    -DGGML_OPENMP="$openmp" \
     -DGGML_NATIVE=ON \
     -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_DIR" --config Release --target llama-server --parallel "$JOBS"

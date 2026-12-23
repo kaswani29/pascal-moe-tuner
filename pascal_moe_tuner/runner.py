@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Protocol, TextIO
 
 from .hardware import HardwareProfile, execute, host_command
-from .planner import (ModelSpec, TuneCandidate, select_pareto_frontier, select_winner,
+from .planner import (LOW_CORE_LIMIT, ModelSpec, TuneCandidate, select_pareto_frontier, select_winner,
                       unsafe_lm_cpu_share)
 
 Status = Literal["ok", "oom", "error", "timeout", "dry_run"]
@@ -28,6 +28,7 @@ Json = dict[str, Any]
 HttpClient = Callable[[str, Json | None, float], Json]
 CACHE_PATH = "/var/cache/llama-cuda"
 CACHE_SIZE = 2147483648
+OPENMP_ENV = ("OMP_WAIT_POLICY=PASSIVE", "GOMP_SPINCOUNT=0")
 NOVEL_PROMPTS = (
     "Write a Python function to merge unsorted closed intervals. Explain its complexity "
     "and test nested, touching and disjoint intervals.",
@@ -331,7 +332,9 @@ class LlamaServerRunner:
 
     def build_command(self, model: ModelSpec, candidate: TuneCandidate) -> list[str]:
         args = server_command(model, candidate, self.binary, self.host, self.port)
-        args = ["env", f"CUDA_CACHE_PATH={self.cuda_cache_path}", f"CUDA_CACHE_MAXSIZE={CACHE_SIZE}", *args]
+        openmp = OPENMP_ENV if self.hardware.cpu_cores <= LOW_CORE_LIMIT else ()
+        args = ["env", f"CUDA_CACHE_PATH={self.cuda_cache_path}", f"CUDA_CACHE_MAXSIZE={CACHE_SIZE}",
+                *openmp, *args]
         if not self.ssh_host:
             return args
         target = "127.0.0.1" if self.host == "0.0.0.0" else self.host

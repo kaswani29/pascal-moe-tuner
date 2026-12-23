@@ -11,6 +11,12 @@ from .hardware import HardwareProfile
 if TYPE_CHECKING:
     from .runner import BenchmarkResult
 
+LOW_CORE_LIMIT = 6
+LM_CPU_SHARE_RISK = (
+    "pinned RAM can wake kcompactd0 and trigger libgomp spin-barrier contention "
+    "(cache hit rates at cpu_share=0.95 dropped 54.7% -> 37.5% on NemoChonk and 83.6% -> 68.2% on Inkling)"
+)
+
 
 @dataclass
 class ModelSpec:
@@ -58,8 +64,12 @@ class SearchSpaceConfig:
 
 
 def unsafe_lm_cpu_share(cores: int, mode: str | None, share: float | None) -> bool:
-    """Flag the small-CPU load-mode regression observed on Pascal."""
-    return cores <= 6 and mode == "none" and share is not None and share >= 0.5
+    """Guard low-core CPUs against libgomp spin-barrier contention when pinned RAM wakes kcompactd0.
+
+    At cpu_share=0.95, cache hits fell 54.7% -> 37.5% on NemoChonk and 83.6% -> 68.2%
+    on Inkling. Use --moe-cache-cpu-share 0.0 with -lm none on 30B–95B MoEs.
+    """
+    return cores <= LOW_CORE_LIMIT and mode == "none" and share is not None and share >= 0.5
 
 
 def generate_candidates(hw: HardwareProfile, model: ModelSpec,
@@ -124,7 +134,8 @@ def plan_candidates_with_warnings(
         effective_mode = mode or fixed_mode
         effective_share = float(fixed_share) if share is None and fixed_share else share
         if unsafe_lm_cpu_share(hw.cpu_cores, effective_mode, effective_share):
-            risk = f"-lm none with --moe-cache-cpu-share >= 0.5 on {hw.cpu_cores} cores can severely slow decoding."
+            risk = (f"With -lm none and --moe-cache-cpu-share >= 0.5 on {hw.cpu_cores} cores, "
+                    f"{LM_CPU_SHARE_RISK}. Use --moe-cache-cpu-share 0.0 with -lm none on 30B–95B MoEs.")
             if not warnings:
                 warnings.append(("Allowed unsafe candidates (--allow-unsafe-lm-cpu-share). "
                                  if cfg.allow_unsafe_lm_cpu_share else "Skipped unsafe candidates. ") + risk)

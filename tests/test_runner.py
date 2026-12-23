@@ -60,6 +60,18 @@ class RunnerTests(unittest.TestCase):
                        telemetry_sampler=lambda: TelemetrySample(8934, 134.5), poll_interval=0.001)
         return LlamaServerRunner(self.hw, **{**options, **kwargs})
 
+    def test_openmp_env_on_small_cpus(self):
+        for cores in (4, 6, 7, 16):
+            with self.subTest(cores=cores):
+                runner = LlamaServerRunner(replace(self.hw, cpu_cores=cores))
+                command = runner.build_command(self.model, self.plan[0])
+                self.assertEqual(command[0], "env")
+                for setting in ("OMP_WAIT_POLICY=PASSIVE", "GOMP_SPINCOUNT=0"):
+                    if cores <= 6:
+                        self.assertIn(setting, command[1:command.index("llama-server")])
+                    else:
+                        self.assertNotIn(setting, command)
+
     def test_measurements(self):
         requests = []
         def http(url, payload, timeout):

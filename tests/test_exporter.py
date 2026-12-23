@@ -42,9 +42,11 @@ class ExportTests(unittest.TestCase):
                                         aliases=['my "model"', "yes", "a\nb"])
         lines = text.splitlines()
         self.assertEqual(lines[:4], ["healthCheckTimeout: 300", "models:", '  "yes: \\"alias\\"":', "    env:"])
-        self.assertEqual(lines[4:6], ['      - "CUDA_CACHE_PATH=/var/cache/llama-cuda"',
-                                     '      - "CUDA_CACHE_MAXSIZE=2147483648"'])
-        cmd = json.loads(lines[6].removeprefix("    cmd: "))
+        self.assertEqual(lines[4:8], ['      - "CUDA_CACHE_PATH=/var/cache/llama-cuda"',
+                                     '      - "CUDA_CACHE_MAXSIZE=2147483648"',
+                                     '      - "OMP_WAIT_POLICY=PASSIVE"',
+                                     '      - "GOMP_SPINCOUNT=0"'])
+        cmd = json.loads(lines[8].removeprefix("    cmd: "))
         self.assertIn("--port ${PORT}", cmd)
         argv = shlex.split(cmd)
         self.assertIn(self.model.model_path, argv)

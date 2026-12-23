@@ -57,7 +57,10 @@ Print CPU model, cores and threads, available and total RAM, and the GPU invento
 
 ### `vram-plan [model.gguf] [options]`
 
-Estimate a GPU budget before starting a server. Supply a local GGUF v3 file or one of the synthetic profiles (`gemma4`, `qwen4`, `nemochonk`, `dense`).
+Estimate a GPU budget before starting a server. Supply a local GGUF v3 file or a synthetic profile. Alongside `gemma4`, `qwen4`, `nemochonk` and `dense`, the late-December 2026 presets model two dense alternatives for 8 GiB cards.
+
+- `muse-glimmer-8gb` uses 7,117 MiB of 29.6B `IQ2_XXS_RXS` weights. With two KV heads and a 2,048-token window on three of every four layers, `q8_0` KV takes 263 MiB at 32K and 484 MiB at 64K. Full GPU placement leaves 300 and 79 MiB respectively after compute overhead, below the default 512 MiB safety margin.
+- `loyal-6gb` uses 5,878 MiB of 26.9B rotated ternary `TQ1_0` weights, leaving 2,314 MiB for KV and overhead.
 
 ```bash
 pascal-moe-tuner vram-plan /models/experts-00001-of-00002.gguf --vram-mib 8192 --ctx 16384 --kv-type q8_0
@@ -108,7 +111,9 @@ Exit codes are 0 for success, 1 for runtime or export failure including no succe
 
 **Prompt bias.** The default `novel` mode warms up separately, then tests Python interval merging, a PostgreSQL rolling window and an asyncio worker pool. Longer runs use deterministic task variations. `repeat` warms and times the same prompt. With `--prompt-mode both`, each set gets `--runs` measurements and only the novel median ranks candidates. The CLI and report warn when the warm median reaches **1.25×** the novel median. This comparison can reveal optimistic MoE or ngram cache results. Prompt difficulty can also affect the ratio.
 
-**Small CPUs.** The search tries `-lm auto` and `-lm none`. On hosts with six or fewer cores, it skips `-lm none` paired with `--moe-cache-cpu-share >= 0.5` because that combination can sharply reduce throughput. Zero share remains eligible. Use `--allow-unsafe-lm-cpu-share` to benchmark the risky combinations explicitly. The CLI and report flag skips and overrides.
+**Small CPUs.** On hosts with six or fewer cores, use `-lm none` with `--moe-cache-cpu-share 0.0` for 30B–95B MoEs. The search skips shares of 0.5 or higher with `-lm none` unless you pass `--allow-unsafe-lm-cpu-share`. The CLI and report flag skips and overrides.
+
+In four-core GTX 1070 profiling, `libgomp` spin barriers consumed 33.5–34.7% of CPU cycles even without contention at the default `GOMP_SPINCOUNT=300000`. With `-t 4`, `-lm none` and a positive CPU share, pinned RAM woke `kcompactd0`, causing 28,351 involuntary context switches and an 83–90% throughput drop. At `cpu_share=0.95`, cache hit rates fell on both models (54.7% -> 37.5% on NemoChonk, 83.6% -> 68.2% on Inkling). Benchmarks on up to six cores and all llama-swap exports set `OMP_WAIT_POLICY=PASSIVE` and `GOMP_SPINCOUNT=0` for OpenMP binaries.
 
 1. **Start with a baseline.** The first candidate uses the same model files, context, GPU layer setting (`-ngl auto`) and necessary safety settings as the tuned candidates. A projector on a GPU with at most 12,288 MiB always gets `--no-mmproj-offload`, including the baseline. Above this threshold the planner leaves placement to the server unless explicitly overridden.
 2. **Budget from free VRAM.** Start with the smaller of total and free memory. Reserve 512 MiB of safety space and a heuristic KV allowance of 128 KiB per context token, with a 256 MiB minimum. Add the draft size when present. For example, at 8192 tokens with a 3072 MiB draft, the minimum `--fit-target` is 4608 MiB. This is memory to leave free during fitting. Actual KV usage varies by architecture and precision.
@@ -143,6 +148,8 @@ git -C "$LLAMA_DIR" rev-parse HEAD
 
 The script clones llama.cpp over HTTPS when `LLAMA_DIR` is missing. An existing checkout builds in place, including a compatible fork. Set `UPDATE_LLAMA=1` to fast-forward an existing branch. For repeat builds, record the printed commit, set `LLAMA_REF` to that full commit in a clean checkout and use the same compiler and host CPU. The script performs a detached checkout when a ref is supplied. Use a fresh build directory when changing CUDA toolkits or CMake generators.
 
+The script defaults to `-DGGML_OPENMP=OFF` to use the native `ggml_threadpool` and avoid `libgomp` spin barriers. Run `./scripts/build_llama_pascal.sh --with-openmp` to opt in to OpenMP.
+
 The build uses `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61 -DGGML_CUDA_FA_ALL_QUANTS=ON -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release`. Native CPU tuning makes the build host important. Ninja is preferred with Make as fallback. The GPU query is optional. For a service, give its account ownership of the cache directory and persist the directory across restarts or container replacements. A warm CUDA JIT cache can avoid repeated PTX compilation stalls.
 
 ## Example output
@@ -169,6 +176,8 @@ models:
     env:
       - "CUDA_CACHE_PATH=/var/cache/llama-cuda"
       - "CUDA_CACHE_MAXSIZE=2147483648"
+      - "OMP_WAIT_POLICY=PASSIVE"
+      - "GOMP_SPINCOUNT=0"
     cmd: "llama-server -m /models/experts.gguf -c 8192 -ngl auto --host 127.0.0.1 --port ${PORT} --mmproj /models/vision.gguf -md /models/draft.gguf --no-mmproj-offload --spec-type draft-dflash --fit-target 2560 -lm auto"
 ```
 

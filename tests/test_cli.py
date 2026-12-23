@@ -121,6 +121,19 @@ class CliTests(unittest.TestCase):
                 self.assertNotIn("FAKE cmake", proc.stdout)
             else:
                 self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61", proc.stdout)
+                self.assertIn("-DGGML_OPENMP=OFF", proc.stdout)
                 self.assertIn("--parallel 2", proc.stdout)
             if version == "11.7":
                 self.assertIn("Warning", proc.stderr)
+
+        proc = subprocess.run(["bash", SCRIPT, "--with-openmp"], text=True, capture_output=True,
+                              env={**env, "VERSION": "12.8"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("-DGGML_OPENMP=ON", proc.stdout)
+        self.assertNotIn("-DGGML_OPENMP=OFF", proc.stdout)
+
+    def test_build_rejects_unknown_flag_before_cuda_probe(self):
+        proc = subprocess.run(["bash", SCRIPT, "--with-openmp", "--unknown"], text=True,
+                              capture_output=True, env={"CUDA_HOME": str(self.root)})
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("ERROR: Unknown option: --unknown", proc.stderr)

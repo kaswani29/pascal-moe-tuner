@@ -107,7 +107,9 @@ class PromptAndGuardTests(unittest.TestCase):
             self.assertEqual(bool(warnings), cores <= 6)
             if warnings:
                 self.assertIn("Allowed" if override else "Skipped", warnings[0])
-                self.assertIn("--moe-cache-cpu-share", warnings[0])
+                for part in ("kcompactd0", "libgomp", "--moe-cache-cpu-share 0.0", "cpu_share=0.95",
+                             "54.7% -> 37.5% on NemoChonk", "83.6% -> 68.2% on Inkling"):
+                    self.assertIn(part, warnings[0])
 
     def test_simulated_penalty_and_bonus(self):
         runner = MockLlamaServerRunner(self.hw)

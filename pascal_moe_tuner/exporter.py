@@ -10,7 +10,7 @@ from typing import Iterable
 
 from .hardware import HardwareProfile
 from .planner import ModelSpec, TuneCandidate
-from .runner import CACHE_SIZE, BenchmarkResult, TuneReport, server_command
+from .runner import CACHE_SIZE, OPENMP_ENV, BenchmarkResult, TuneReport, server_command
 
 
 def save_json_report(report: TuneReport, path: str | Path) -> None:
@@ -136,6 +136,7 @@ def generate_llama_swap_yaml(report: TuneReport, *, llama_server_bin: str | None
              f"  {quote(model_alias or report.model.name)}:",
              "    env:", f"      - {quote('CUDA_CACHE_PATH=' + cache)}",
              f"      - {quote(f'CUDA_CACHE_MAXSIZE={CACHE_SIZE}')}",
+             *(f"      - {quote(setting)}" for setting in OPENMP_ENV),
              f"    cmd: {quote(_deployment(report, llama_server_bin))}"]
     if proxy is not None:
         lines.append(f"    proxy: {quote(proxy)}")
