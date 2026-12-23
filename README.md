@@ -1,10 +1,14 @@
 # pascal-moe-tuner
 
-Find a fast `llama-server` configuration for a particular GGUF, GPU and context size. The tuner runs one candidate at a time, compares it with a baseline and writes the measurements, a Markdown report and a deployable llama-swap configuration.
+Find a fast `llama-server` configuration for a particular GGUF, GPU and context size. The tuner runs one candidate at a time, compares it with a baseline and writes the measurements, a Markdown report and a deployable `llama-swap.yaml` configuration.
 
-An 8–16 GiB NVIDIA Pascal card such as a GTX 1080 Ti (`sm_61`) can still make good use of a host with plenty of RAM. Modern mixture-of-experts (MoE) models may have many more weights than will fit in VRAM. Keeping some experts on the CPU can leave room for the most useful GPU work. Dense models face a different trade-off when the main weights, draft model and KV cache compete for the same memory. The fastest combination depends on the model, driver, context and CPU memory bandwidth.
+![pascal-moe-tuner Pareto sweep and auto-exported llama-swap.yaml on EVGA GTX 1070 8 GB](assets/pareto_hero.png)
 
-Python 3.10+ · standard library only at runtime · Apache-2.0
+![pascal-moe-tuner animated terminal walkthrough: detect, tune, and export-swap](assets/tuner_demo.gif)
+
+An 8–16 GiB NVIDIA Pascal card such as a GTX 1070 or GTX 1080 Ti (`sm_61`) can still make good use of a host with plenty of RAM. Modern mixture-of-experts (MoE) models may have many more weights than will fit in VRAM. Keeping some experts on the CPU can leave room for the most useful GPU work. Dense models face a different trade-off when the main weights, draft model and KV cache compete for the same memory. The fastest combination depends on the model, driver, context and CPU memory bandwidth.
+
+Python 3.10+ · standard library only at runtime · Apache-2.0 · Companion to [`kaswani29/gtx1070-local-ai-noca`](https://github.com/kaswani29/gtx1070-local-ai-noca)
 
 ## Quick start
 
