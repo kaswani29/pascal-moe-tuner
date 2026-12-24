@@ -32,9 +32,9 @@ class CliTests(unittest.TestCase):
 
     def test_help_and_version(self):
         for cmd in ([], ["detect"], ["doctor"], ["vram-plan"], ["rco-profile"],
-                    ["tune"], ["report"], ["export-swap"]):
+                    ["tune"], ["report"], ["export-swap"], ["route-export"]):
             self.assertIn("usage:", self.cli(*cmd, "--help"))
-        self.assertIn("0.1.0", self.cli("--version"))
+        self.assertIn("1.0.0", self.cli("--version"))
 
     def test_doctor_flags_and_validation(self) -> None:
         help_text = self.cli("doctor", "--help")

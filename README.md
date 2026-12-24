@@ -12,6 +12,8 @@ An 8–16 GiB NVIDIA Pascal card such as a GTX 1070 or GTX 1080 Ti (`sm_61`) can
 
 Python 3.10+ · standard library only at runtime · Apache-2.0 · Companion to [`kaswani29/gtx1070-local-ai-noca`](https://github.com/kaswani29/gtx1070-local-ai-noca)
 
+**New in v1.0.0** — `route-export` selects an engine for each model and writes one multi-model `llama-swap.yaml` without running benchmarks.
+
 ## Quick start
 
 From the repository root, run the module directly or install the console command. Editable installation uses setuptools 77.0.3 or newer at build time.
@@ -50,6 +52,39 @@ pascal-moe-tuner tune --dense --model /models/main.gguf \
 ## Command reference
 
 Use `--help` after any command for the full argument list. Global `--version` prints the package version.
+
+### `route-export --model SPEC … [--models-file models.json]`
+
+```bash
+pascal-moe-tuner route-export --mock-gpu 8gb --storage hdd \
+  --model gemma4-gsq-iq2s --model loyal-6gb --model qwen4-gsq-iq3-xxs \
+  --out llama-swap.yaml
+pascal-moe-tuner route-export --mock-gpu 24gb --model chat=/models/chat.gguf \
+  --models-file models.json --json
+```
+
+Repeat `--model` with a local GGUF, `alias=path` or a `vram-plan` preset. Presets use synthetic metadata and a relative `<preset>.gguf` path. To set deployment paths, aliases or an explicit `engine`, use a JSON array or a manifest like this one.
+
+```json
+{
+  "models": [
+    {"alias": "vision", "model_path": "/models/gemma4.gguf", "mmproj_path": "/models/vision.gguf"},
+    {"alias": "lookup", "preset": "qwen4-gsq-iq3-xxs", "model_path": "/models/qwen4.gguf",
+     "ple_path": "/models/ngram.gguf", "aliases": ["fast"]}
+  ]
+}
+```
+
+| Model and hardware | Automatic engine |
+|---|---|
+| Loyal or rotated ternary TQ1_0 | `loyal6gb` |
+| Split PLE, Qwen4 N-gram or explicit `ple_path` with ≥24,576 MiB RAM | `polystrata` |
+| MoE on `sm_61`, or dense on `sm_61` with ≤12,288 MiB VRAM | `pascal-turbo` |
+| Other deployments, including dense models on a P40 | `llama-server` |
+
+Below the RAM threshold, PLE models fall back to `pascal-turbo` on `sm_61` or `llama-server` elsewhere with a warning. On HDD, the YAML includes a PolyStrata prewarm comment. `--wrap-hdd-prewarm` runs it before startup only for an explicit PLE file or an inferred second shard.
+
+Hardware defaults to local detection. Use `--ssh-host` for remote detection, or `--mock-gpu 8gb|11gb|24gb|non-pascal` for offline planning. Override resources with `--gpu-arch`, `--vram-mib`, `--ram-mib` and `--cpu-cores`. Each binary defaults to its engine name. Set the corresponding `--<engine>-bin` to your installed build. Confirm model paths and supported flags before deployment. `--json` selects a schema-v1 plan with commands, notes and warnings. `--out` writes the selected format atomically.
 
 ### `detect [--ssh-host HOST] [--json] [--mock]`
 

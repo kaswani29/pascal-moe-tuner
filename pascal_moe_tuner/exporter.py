@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shlex
 import tempfile
 from dataclasses import asdict
@@ -14,8 +13,6 @@ from typing import Iterable
 from .hardware import HardwareProfile
 from .planner import ModelSpec, TuneCandidate
 from .runner import CACHE_SIZE, OPENMP_ENV, BenchmarkResult, TuneReport, server_command
-
-_SWAP_MACRO = re.compile(r"\$\{[^}]*\}")
 
 
 def atomic_write_text(path: str | Path, text: str) -> None:
@@ -42,9 +39,14 @@ def _yaml_quote(value: str) -> str:
 
 
 def _reject_macro(name: str, value: str) -> str:
-    if _SWAP_MACRO.search(value):
+    # An unfinished opener can consume a later generated ${PORT} in the same scalar.
+    if "${" in value:
         raise ValueError(f"{name} must not contain llama-swap macro syntax (${{...}})")
     return value
+
+
+def _validate_proxy(proxy: str) -> None:
+    _reject_macro("proxy", proxy.replace("${PORT}", ""))
 
 
 def save_json_report(report: TuneReport, path: str | Path) -> None:
@@ -180,6 +182,7 @@ def generate_llama_swap_yaml(report: TuneReport, *, llama_server_bin: str | None
              *(f"      - {quote(setting)}" for setting in OPENMP_ENV),
              f"    cmd: {quote(_deployment(report, llama_server_bin))}"]
     if proxy is not None:
+        _validate_proxy(proxy)
         lines.append(f"    proxy: {quote(proxy)}")
     if ttl is not None:
         lines.append(f"    ttl: {ttl}")

@@ -34,3 +34,4 @@ jobs:
           pascal-moe-tuner detect --mock
           pascal-moe-tuner detect --mock --json
           pascal-moe-tuner doctor --json
+          pascal-moe-tuner route-export --mock-gpu 8gb --storage hdd --model gemma4-gsq-iq2s --model qwen4-gsq-iq3-xxs --model loyal-6gb

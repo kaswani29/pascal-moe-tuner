@@ -77,6 +77,8 @@ class GgufInfo:
     cpu_resident_bytes: int = 0
     cpu_resident_tensor_count: int = 0
     notes: list[str] = field(default_factory=list)
+    has_tq1_0: bool = False
+    has_ple: bool = False
 
     @property
     def is_moe(self) -> bool:
@@ -271,7 +273,11 @@ def _read_directory(path: Path, budget: _Budget | None = None) -> GgufInfo:
                 elif len(budget.unknown_types) == 9:
                     info.warnings.append("Additional unknown GGML types omitted; estimating them as F32.")
             size = _row_bytes(dims[0], kind) * math.prod(dims[1:])
+            if kind == 34:  # GGML_TYPE_TQ1_0
+                info.has_tq1_0 = True
             if is_lookup_tensor(name):
+                if name != "token_embd.weight":
+                    info.has_ple = True
                 info.cpu_resident_tensor_count += 1
                 info.cpu_resident_bytes += size
             elif _EXPERT.search(name):
@@ -315,6 +321,8 @@ def inspect_gguf(path: str | Path, *, discover_shards: bool = True) -> GgufInfo:
                 if not key.startswith("split."):
                     info.metadata.setdefault(key, value)
             info.shards_found += 1
+            info.has_tq1_0 |= other.has_tq1_0
+            info.has_ple |= other.has_ple
             info.tensor_count += other.tensor_count
             info.expert_tensor_count += other.expert_tensor_count
             info.cpu_resident_tensor_count += other.cpu_resident_tensor_count

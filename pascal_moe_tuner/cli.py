@@ -18,6 +18,8 @@ from .gguf_inspect import (KV_TYPES, MOCK_ARCHES, inspect_gguf, mock_gguf_info,
 from .hardware import detect_hardware, mock_hardware
 from .planner import ModelSpec, SearchSpaceConfig, plan_candidates_with_warnings
 from .rco import BPW_TIERS, build_heuristic_rco_profile, load_rco_allocation, render_rco_profile
+from .router import (ENGINES, generate_route_yaml, load_route_models, mock_hardware_tier,
+                     parse_route_model, plan_routes)
 from .runner import CACHE_PATH, BenchmarkResult, LlamaServerRunner, MockLlamaServerRunner
 
 
@@ -80,6 +82,31 @@ def _parser() -> argparse.ArgumentParser:
     output.add_argument("--flags-only", action="store_true", help="print only shell-quoted --tensor-type flags")
     output.add_argument("--json", action="store_true", help="emit the profile as JSON")
 
+    route = commands.add_parser("route-export", help="route models to engines and emit llama-swap YAML")
+    route.add_argument("--model", action="append", default=[], metavar="SPEC",
+                       help="preset, model.gguf or alias=path (repeatable)")
+    route.add_argument("--models-file", type=Path, metavar="JSON", help="JSON model manifest")
+    source = route.add_mutually_exclusive_group()
+    source.add_argument("--ssh-host", metavar="HOST", help="detect remote hardware")
+    source.add_argument("--mock-gpu", choices=("8gb", "11gb", "24gb", "non-pascal"))
+    route.add_argument("--gpu-arch", help="override target architecture, e.g. sm_61")
+    route.add_argument("--vram-mib", type=_positive)
+    route.add_argument("--ram-mib", type=_positive)
+    route.add_argument("--cpu-cores", type=_positive)
+    route.add_argument("--storage", choices=("ssd", "hdd", "nvme"), default="ssd")
+    route.add_argument("--wrap-hdd-prewarm", action="store_true", help="prewarm known PLE shards before launch")
+    route.add_argument("--ctx-size", type=_positive, default=16384)
+    route.add_argument("--kv-type", choices=KV_TYPES, default="q8_0")
+    for engine in ENGINES:
+        route.add_argument(f"--{engine}-bin", default=engine, metavar="PATH")
+    route.add_argument("--host", default="127.0.0.1", help="server bind address")
+    route.add_argument("--cuda-cache-path", default=CACHE_PATH)
+    route.add_argument("--health-check-timeout", type=_positive, default=300)
+    route.add_argument("--proxy", help="proxy URL (only the ${PORT} macro is allowed)")
+    route.add_argument("--ttl", type=_nonnegative)
+    route.add_argument("--json", action="store_true", help="emit the routing plan instead of YAML")
+    route.add_argument("--out", type=Path, metavar="PATH", help="write to this file instead of stdout")
+
     tune = commands.add_parser("tune", help="benchmark a sequential search plan")
     tune.add_argument("--model", required=True, metavar="PATH", help="GGUF path on the server")
     tune.add_argument("--name", help="model alias (defaults to filename stem)")
@@ -125,6 +152,23 @@ def _write(text: str, path: Path | None) -> None:
     else:
         atomic_write_text(path, text)
         print(f"Wrote {path}")
+
+
+def _route_export(args: argparse.Namespace) -> None:
+    models = [parse_route_model(spec) for spec in args.model]
+    if args.models_file:
+        models.extend(load_route_models(args.models_file))
+    hw = mock_hardware_tier(args.mock_gpu) if args.mock_gpu else None
+    plan = plan_routes(models, hw, ssh_host=args.ssh_host, gpu_arch=args.gpu_arch,
+                       vram_mib=args.vram_mib, ram_mib=args.ram_mib, cpu_cores=args.cpu_cores,
+                       storage=args.storage, wrap_hdd_prewarm=args.wrap_hdd_prewarm,
+                       ctx_size=args.ctx_size, kv_type=args.kv_type, host=args.host,
+                       pascal_turbo_bin=args.pascal_turbo_bin, llama_server_bin=args.llama_server_bin,
+                       polystrata_bin=args.polystrata_bin, loyal6gb_bin=args.loyal6gb_bin,
+                       cuda_cache_path=args.cuda_cache_path, health_check_timeout=args.health_check_timeout,
+                       proxy=args.proxy, ttl=args.ttl)
+    text = json.dumps(plan.to_dict(), indent=2, ensure_ascii=False) + "\n" if args.json else generate_route_yaml(plan)
+    _write(text, args.out)
 
 
 def _tune(args: argparse.Namespace) -> int:
@@ -220,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
                 profile = load_rco_allocation(args.allocation, granularity=args.granularity or "compact", **options)
             print(json.dumps(profile.to_dict(), indent=2) if args.json else
                   render_rco_profile(profile, flags_only=args.flags_only))
+        elif args.command == "route-export":
+            _route_export(args)
         elif args.command == "tune":
             return _tune(args)
         else:
